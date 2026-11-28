@@ -2031,20 +2031,21 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text == "🎁 User Perks / Free Quota":
         admin_states[user_id] = "WAITING_USER_PERK_CMD"
         guide_msg = (
-            f"🎁 **User Perks & Custom Quota Manager**\n"
+            f"🎁 **مدیریت سریع اعتبار کاربران**\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"Send a command in the format: `USER_ID ACTION +AMOUNT` or `-AMOUNT`\n\n"
-            f"📌 **Available Actions:**\n"
-            f"• `email_days +3` / `-1` → Add or deduct **Free Email Days**\n"
-            f"• `email_free +5` / `-2` → Add or deduct **Free Email Count**\n"
-            f"• `proxy_days +2` / `-1` → Add or deduct **Proxy Subscription Days**\n"
-            f"• `proxy_count +200` / `-50` → Add or deduct **Proxy Quantity Quota**\n"
-            f"• `num_free +3` / `-1` → Add or deduct **Free Number Count**\n\n"
-            f"💡 **Examples:**\n"
-            f"`123456789 email_days +3`\n"
-            f"`123456789 proxy_days +2`\n"
-            f"`123456789 proxy_count -50`\n"
-            f"`123456789 num_free +5`"
+            f"فرمت دستور:\n"
+            f"`[آیدی کاربر] [em|pr|num] [تعداد با +/-] [day اختیاری] [نام کشور اختیاری برای num]`\n\n"
+            f"📌 **قوانین:**\n"
+            f"• نام کوتاه بخش‌ها: `em` (ایمیل)، `pr` (پروکسی)، `num` (شماره)\n"
+            f"• اگر قبل عدد `-` بگذاری یعنی **کم شود**، نگذاری یعنی **اضافه شود**\n"
+            f"• اگر جلوی عدد `day` بنویسی یعنی **بر اساس روز**، ننویسی یعنی **تعداد**\n"
+            f"• جلوی `num` نام کشور بنویسی یعنی **همان کشور**، ننویسی یعنی **کلاً**\n\n"
+            f"💡 **مثال‌ها:**\n"
+            f"`123456789 em 5`\n"
+            f"`123456789 pr 3 day`\n"
+            f"`123456789 pr -1 day`\n"
+            f"`123456789 num 4 iran`\n"
+            f"`123456789 num 2`"
         )
         await update.message.reply_text(
             guide_msg,
@@ -2089,127 +2090,177 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if state == "WAITING_USER_PERK_CMD":
         parts = text.strip().split()
-        if len(parts) != 3 or not parts[0].isdigit():
+        if len(parts) < 3 or not parts[0].isdigit():
             await update.message.reply_text(
-                "❌ Invalid format! Use: `USER_ID ACTION +AMOUNT`\nExample: `123456789 email_days +3`",
+                "❌ فرمت نامعتبر است!\nمثال‌ها:\n`123456789 em 5`\n`123456789 pr -2 day`\n`123456789 num 4 iran`\n`123456789 num 3`",
                 parse_mode="Markdown"
             )
             return
 
         target_uid = int(parts[0])
-        action_key = parts[1].lower().strip()
-        val_str = parts[2].strip()
-
-        valid_actions = {"email_days", "email_free", "proxy_days", "proxy_count", "num_free"}
-        if action_key not in valid_actions:
+        item_short = parts[1].lower().strip()
+        if item_short not in {"em", "pr", "num"}:
             await update.message.reply_text(
-                "❌ Unknown action! Valid actions: `email_days`, `email_free`, `proxy_days`, `proxy_count`, `num_free`.",
+                "❌ بخش دوم باید یکی از موارد کوتاه زیر باشد:\n• `em` (ایمیل)\n• `pr` (پروکسی)\n• `num` (شماره)",
                 parse_mode="Markdown"
             )
             return
 
+        amt_tok = parts[2].strip().lower()
+        rest_toks = parts[3:]
+        is_day_mode = False
+
+        attached_match = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)day", amt_tok)
+        if attached_match:
+            raw_num_str = attached_match.group(1)
+            is_day_mode = True
+        else:
+            if not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", amt_tok):
+                await update.message.reply_text(
+                    "❌ بخش سوم باید عدد (مثل `5` یا `-3`) و در صورت نیاز `day` باشد (مثل `5 day` یا `5day`).",
+                    parse_mode="Markdown"
+                )
+                return
+            raw_num_str = amt_tok
+            if rest_toks and rest_toks[0].lower() == "day":
+                is_day_mode = True
+                rest_toks = rest_toks[1:]
+
+        country_filter = ""
+        if rest_toks:
+            if item_short != "num":
+                await update.message.reply_text(
+                    "❌ نام کشور فقط برای `num` (شماره) کاربرد دارد.",
+                    parse_mode="Markdown"
+                )
+                return
+            country_filter = " ".join(rest_toks).strip()
+
         try:
-            delta_val = float(val_str) if action_key in {"email_days", "proxy_days"} else int(float(val_str))
+            delta_val = float(raw_num_str) if is_day_mode else int(float(raw_num_str))
             if delta_val == 0:
                 raise ValueError
         except ValueError:
-            await update.message.reply_text("❌ Invalid amount! Provide a non-zero positive or negative number (e.g., `+3` or `-1`).", parse_mode="Markdown")
+            await update.message.reply_text("❌ مقدار نمی‌تواند صفر باشد.", parse_mode="Markdown")
             return
 
         t_rec = get_user_record(target_uid)
         now_ts = time.time()
         user_notice_line = ""
         admin_summary_line = ""
+        action_key = ""
 
-        if action_key == "email_days":
-            curr_exp = float(t_rec.get("free_email_expires_at", 0.0) or 0.0)
-            base_ts = curr_exp if curr_exp > now_ts else now_ts
-            new_exp = base_ts + (delta_val * 86400.0)
-            if new_exp <= now_ts:
-                t_rec["free_email_expires_at"] = 0.0
-                rem_days = 0.0
+        if item_short == "em":
+            if is_day_mode:
+                action_key = "email_days"
+                curr_exp = float(t_rec.get("free_email_expires_at", 0.0) or 0.0)
+                base_ts = curr_exp if curr_exp > now_ts else now_ts
+                new_exp = base_ts + (delta_val * 86400.0)
+                if new_exp <= now_ts:
+                    t_rec["free_email_expires_at"] = 0.0
+                    rem_days = 0.0
+                else:
+                    t_rec["free_email_expires_at"] = new_exp
+                    rem_days = round((new_exp - now_ts) / 86400.0, 2)
+                sign_str = f"+{delta_val:g}" if delta_val > 0 else f"{delta_val:g}"
+                admin_summary_line = f"📧 **ایمیل (`em`) [روزانه]:** `{sign_str} روز` (باقی‌مانده: `{rem_days} روز`)"
+                user_notice_line = (
+                    f"🎁 **اعتبار روزانه ایمیل (`em`) تغییر کرد!**\n"
+                    f"▫️ **تغییر:** `{sign_str} روز`\n"
+                    f"▫️ **باقی‌مانده:** `{rem_days} روز`"
+                )
             else:
-                t_rec["free_email_expires_at"] = new_exp
-                rem_days = round((new_exp - now_ts) / 86400.0, 2)
-            sign_str = f"+{delta_val:g}" if delta_val > 0 else f"{delta_val:g}"
-            admin_summary_line = f"📧 **Free Email Days:** `{sign_str}d` (Remaining: `{rem_days}d`)"
-            user_notice_line = (
-                f"🎁 **Free Email Access Updated!**\n"
-                f"▫️ **Change:** `{sign_str} day(s)`\n"
-                f"▫️ **Remaining Free Email Time:** `{rem_days} day(s)`"
-            )
+                action_key = "email_free"
+                old_cnt = int(t_rec.get("free_email_count", 0) or 0)
+                new_cnt = max(0, old_cnt + int(delta_val))
+                t_rec["free_email_count"] = new_cnt
+                sign_str = f"+{int(delta_val)}" if delta_val > 0 else f"{int(delta_val)}"
+                admin_summary_line = f"📧 **ایمیل (`em`) [تعداد]:** `{sign_str}` (موجودی جدید: `{new_cnt}`)"
+                user_notice_line = (
+                    f"🎁 **تعداد ایمیل رایگان (`em`) تغییر کرد!**\n"
+                    f"▫️ **تغییر:** `{sign_str}`\n"
+                    f"▫️ **موجودی جدید:** `{new_cnt}`"
+                )
 
-        elif action_key == "email_free":
-            old_cnt = int(t_rec.get("free_email_count", 0) or 0)
-            new_cnt = max(0, old_cnt + int(delta_val))
-            t_rec["free_email_count"] = new_cnt
-            sign_str = f"+{int(delta_val)}" if delta_val > 0 else f"{int(delta_val)}"
-            admin_summary_line = f"📧 **Free Email Count:** `{sign_str}` (Total Remaining: `{new_cnt}`)"
-            user_notice_line = (
-                f"🎁 **Free Email Quota Updated!**\n"
-                f"▫️ **Change:** `{sign_str} email(s)`\n"
-                f"▫️ **Remaining Free Emails:** `{new_cnt}`"
-            )
-
-        elif action_key == "proxy_days":
-            curr_exp = float(t_rec.get("proxy_expires_at", 0.0) or 0.0)
-            base_ts = curr_exp if curr_exp > now_ts else now_ts
-            new_exp = base_ts + (delta_val * 86400.0)
-            if new_exp <= now_ts:
-                t_rec["proxy_expires_at"] = 0.0
-                rem_days = 0.0
+        elif item_short == "pr":
+            if is_day_mode:
+                action_key = "proxy_days"
+                curr_exp = float(t_rec.get("proxy_expires_at", 0.0) or 0.0)
+                base_ts = curr_exp if curr_exp > now_ts else now_ts
+                new_exp = base_ts + (delta_val * 86400.0)
+                if new_exp <= now_ts:
+                    t_rec["proxy_expires_at"] = 0.0
+                    rem_days = 0.0
+                else:
+                    t_rec["proxy_expires_at"] = new_exp
+                    proxy_list = proxies_db.get("proxies", [])
+                    if not str(t_rec.get("active_proxy", "")).strip() and proxy_list:
+                        last_idx = t_rec.get("last_proxy_idx", -1)
+                        next_idx = (last_idx + 1) % len(proxy_list)
+                        t_rec["last_proxy_idx"] = next_idx
+                        t_rec["active_proxy"] = proxy_list[next_idx]
+                    rem_days = round((new_exp - now_ts) / 86400.0, 2)
+                sign_str = f"+{delta_val:g}" if delta_val > 0 else f"{delta_val:g}"
+                admin_summary_line = f"🌐 **پروکسی (`pr`) [روزانه]:** `{sign_str} روز` (باقی‌مانده: `{rem_days} روز`)"
+                user_notice_line = (
+                    f"🌐 **اعتبار روزانه پروکسی (`pr`) تغییر کرد!**\n"
+                    f"▫️ **تغییر:** `{sign_str} روز`\n"
+                    f"▫️ **باقی‌مانده:** `{rem_days} روز`"
+                )
             else:
-                t_rec["proxy_expires_at"] = new_exp
-                proxy_list = proxies_db.get("proxies", [])
-                if not str(t_rec.get("active_proxy", "")).strip() and proxy_list:
-                    last_idx = t_rec.get("last_proxy_idx", -1)
-                    next_idx = (last_idx + 1) % len(proxy_list)
-                    t_rec["last_proxy_idx"] = next_idx
-                    t_rec["active_proxy"] = proxy_list[next_idx]
-                rem_days = round((new_exp - now_ts) / 86400.0, 2)
-            sign_str = f"+{delta_val:g}" if delta_val > 0 else f"{delta_val:g}"
-            admin_summary_line = f"🌐 **Proxy Subscription Days:** `{sign_str}d` (Remaining: `{rem_days}d`)"
-            user_notice_line = (
-                f"🌐 **Proxy Subscription Days Updated!**\n"
-                f"▫️ **Change:** `{sign_str} day(s)`\n"
-                f"▫️ **Remaining Proxy Days:** `{rem_days} day(s)`"
-            )
+                action_key = "proxy_count"
+                old_cnt = int(t_rec.get("proxy_remaining_count", 0) or 0)
+                new_cnt = max(0, old_cnt + int(delta_val))
+                t_rec["proxy_remaining_count"] = new_cnt
+                if new_cnt > 0:
+                    proxy_list = proxies_db.get("proxies", [])
+                    if not str(t_rec.get("active_proxy", "")).strip() and proxy_list:
+                        last_idx = t_rec.get("last_proxy_idx", -1)
+                        next_idx = (last_idx + 1) % len(proxy_list)
+                        t_rec["last_proxy_idx"] = next_idx
+                        t_rec["active_proxy"] = proxy_list[next_idx]
+                sign_str = f"+{int(delta_val)}" if delta_val > 0 else f"{int(delta_val)}"
+                admin_summary_line = f"🌐 **پروکسی (`pr`) [تعداد]:** `{sign_str}` (موجودی جدید: `{new_cnt}`)"
+                user_notice_line = (
+                    f"🌐 **تعداد اعتبار پروکسی (`pr`) تغییر کرد!**\n"
+                    f"▫️ **تغییر:** `{sign_str}`\n"
+                    f"▫️ **موجودی جدید:** `{new_cnt}`"
+                )
 
-        elif action_key == "proxy_count":
-            old_cnt = int(t_rec.get("proxy_remaining_count", 0) or 0)
-            new_cnt = max(0, old_cnt + int(delta_val))
-            t_rec["proxy_remaining_count"] = new_cnt
-            if new_cnt > 0:
-                proxy_list = proxies_db.get("proxies", [])
-                if not str(t_rec.get("active_proxy", "")).strip() and proxy_list:
-                    last_idx = t_rec.get("last_proxy_idx", -1)
-                    next_idx = (last_idx + 1) % len(proxy_list)
-                    t_rec["last_proxy_idx"] = next_idx
-                    t_rec["active_proxy"] = proxy_list[next_idx]
-            sign_str = f"+{int(delta_val)}" if delta_val > 0 else f"{int(delta_val)}"
-            admin_summary_line = f"🌐 **Proxy Quantity Quota:** `{sign_str}` (Total Remaining: `{new_cnt}`)"
-            user_notice_line = (
-                f"🌐 **Proxy Quantity Quota Updated!**\n"
-                f"▫️ **Change:** `{sign_str} proxy(s)`\n"
-                f"▫️ **Remaining Proxy Deliveries:** `{new_cnt}`"
-            )
-
-        elif action_key == "num_free":
-            old_cnt = int(t_rec.get("free_number_count", 0) or 0)
-            new_cnt = max(0, old_cnt + int(delta_val))
-            t_rec["free_number_count"] = new_cnt
-            sign_str = f"+{int(delta_val)}" if delta_val > 0 else f"{int(delta_val)}"
-            admin_summary_line = f"📱 **Free Number Count:** `{sign_str}` (Total Remaining: `{new_cnt}`)"
-            user_notice_line = (
-                f"📱 **Free Number Quota Updated!**\n"
-                f"▫️ **Change:** `{sign_str} number(s)`\n"
-                f"▫️ **Remaining Free Numbers:** `{new_cnt}`"
-            )
+        elif item_short == "num":
+            norm_c = country_filter.strip().lower()
+            t_rec.setdefault("free_number_by_country", {})
+            if norm_c:
+                action_key = f"num_free_{norm_c}"
+                old_cnt = int(t_rec["free_number_by_country"].get(norm_c, 0) or 0)
+                new_cnt = max(0, old_cnt + int(delta_val))
+                t_rec["free_number_by_country"][norm_c] = new_cnt
+                sign_str = f"+{int(delta_val)}" if delta_val > 0 else f"{int(delta_val)}"
+                admin_summary_line = f"📱 **شماره (`num`) [{country_filter}]:** `{sign_str}` (موجودی جدید: `{new_cnt}`)"
+                user_notice_line = (
+                    f"📱 **اعتبار شماره (`num`) برای کشور `{country_filter}` تغییر کرد!**\n"
+                    f"▫️ **تغییر:** `{sign_str}`\n"
+                    f"▫️ **موجودی جدید:** `{new_cnt}`"
+                )
+            else:
+                action_key = "num_free"
+                old_cnt = int(t_rec.get("free_number_count", 0) or 0)
+                new_cnt = max(0, old_cnt + int(delta_val))
+                t_rec["free_number_count"] = new_cnt
+                sign_str = f"+{int(delta_val)}" if delta_val > 0 else f"{int(delta_val)}"
+                admin_summary_line = f"📱 **شماره (`num`) [کلاً]:** `{sign_str}` (موجودی جدید: `{new_cnt}`)"
+                user_notice_line = (
+                    f"📱 **اعتبار کلی شماره (`num`) تغییر کرد!**\n"
+                    f"▫️ **تغییر:** `{sign_str}`\n"
+                    f"▫️ **موجودی جدید:** `{new_cnt}`"
+                )
 
         history_db.append({
             "type": "admin_user_perk",
             "user_id": target_uid,
             "action": action_key,
+            "country": country_filter,
+            "is_day": is_day_mode,
             "delta": delta_val,
             "ts": now_ts,
             "date": get_today_iran_str(),
@@ -2223,16 +2274,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await context.bot.send_message(
                 chat_id=target_uid,
-                text=f"🔔 **ACCOUNT PERK NOTIFICATION**\n━━━━━━━━━━━━━━━━━━━━\n{user_notice_line}",
+                text=f"🔔 **اعلان تغییر اعتبار حساب**\n━━━━━━━━━━━━━━━━━━━━\n{user_notice_line}",
                 parse_mode="Markdown"
             )
             notified = True
         except Exception as e:
             logging.warning(f"Could not notify user {target_uid} about perk change: {e}")
 
-        notify_txt = "📩 User notified." if notified else "⚠️ Saved, but user could not be messaged."
+        notify_txt = "📩 به کاربر اطلاع داده شد." if notified else "⚠️ ذخیره شد، اما امکان ارسال پیام به کاربر نبود."
         await update.message.reply_text(
-            f"✅ **Updated User `{target_uid}`**\n"
+            f"✅ **اعتبار کاربر `{target_uid}` به‌روزرسانی شد**\n"
             f"{admin_summary_line}\n"
             f"{notify_txt}",
             parse_mode="Markdown",
