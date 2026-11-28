@@ -816,6 +816,12 @@ def get_user_record(user_id):
         users_db[u_str]["purchase_logs"] = []
     if "balance_adjustments" not in users_db[u_str]:
         users_db[u_str]["balance_adjustments"] = []
+    if "free_email_expires_at" not in users_db[u_str]:
+        users_db[u_str]["free_email_expires_at"] = 0.0
+    if "free_email_count" not in users_db[u_str]:
+        users_db[u_str]["free_email_count"] = 0
+    if "free_number_count" not in users_db[u_str]:
+        users_db[u_str]["free_number_count"] = 0
     return users_db[u_str]
 
 def has_active_proxy_membership(u_rec, now_ts=None):
@@ -1061,7 +1067,10 @@ async def auto_refund_worker(application: Application):
                             if user_id:
                                 u_rec = get_user_record(user_id)
                                 refund_amount = item.get("paid_price", get_country_effective_price(country))
-                                u_rec["balance"] = round(u_rec.get("balance", 0.0) + refund_amount, 4)
+                                if item.get("used_free_credit", False):
+                                    u_rec["free_number_count"] = int(u_rec.get("free_number_count", 0) or 0) + 1
+                                else:
+                                    u_rec["balance"] = round(u_rec.get("balance", 0.0) + refund_amount, 4)
                                 
                                 num_str = str(item.get("number", ""))
                                 if num_str:
@@ -1083,10 +1092,11 @@ async def auto_refund_worker(application: Application):
                                 d_st[country]["nocode"] = d_st[country].get("nocode", 0) + 1
                                 updated = True
 
+                                ref_detail = "🎁 `1 Free Number` credit has been restored to your account." if item.get("used_free_credit", False) else f"`${refund_amount:.3f} USD` has been refunded to your balance."
                                 refund_text = (
                                     f"⏰ **Automatic Refund (10-Min Timeout)**\n\n"
                                     f"No OTP was received within 10 minutes for your {country} number. "
-                                    f"`${refund_amount:.3f} USD` has been refunded to your balance."
+                                    f"{ref_detail}"
                                 )
                                 buy_again_markup = build_country_selection_markup()
                                 chat_id = item.get("chat_id") or int(user_id)
@@ -1223,6 +1233,7 @@ def get_price_country_keyboard():
 
 def get_discount_menu_keyboard():
     rows = [
+        ["🎁 User Perks / Free Quota", "📋 View User Perks"],
         ["🏷 All Numbers Discount", "🏷 Email Discount"],
         ["🏷 All Proxies Discount", "🗑 Clear All Discounts"]
     ]
@@ -1439,9 +1450,20 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Buy Email Flow (Venus Server 1, Venus Server 2 & Mail.tm)
     # ==========================================
     if text in ["📧 Buy Email", "📧 Mail.tm Email"]:
-        price = get_email_effective_price()
+        now_ts = time.time()
+        has_free_email_days = float(u_rec.get("free_email_expires_at", 0.0) or 0.0) > now_ts
+        free_email_credits = int(u_rec.get("free_email_count", 0) or 0)
+        using_free_email_quota = False
 
-        if u_rec.get("balance", 0.0) < price:
+        if has_free_email_days:
+            price = 0.0
+        elif free_email_credits > 0:
+            price = 0.0
+            using_free_email_quota = True
+        else:
+            price = get_email_effective_price()
+
+        if price > 0 and u_rec.get("balance", 0.0) < price:
             await update.message.reply_text(
                 f"❌ **Insufficient Balance!**\n\n"
                 f"💵 **Email Price:** `${price:.3f} USD`\n"
@@ -1467,10 +1489,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     pass
 
             if email_addr and mail_token:
+                if using_free_email_quota:
+                    u_rec["free_email_count"] = max(0, int(u_rec.get("free_email_count", 0)) - 1)
                 u_rec["balance"] = round(u_rec.get("balance", 0.0) - price, 4)
                 u_rec["total_purchased"] = u_rec.get("total_purchased", 0) + 1
                 u_rec["total_spent"] = round(u_rec.get("total_spent", 0.0) + price, 4)
-                await log_usage_action(user_id, "email", detail=email_addr, price=price, extra={"server": email_server})
+                await log_usage_action(user_id, "email", detail=email_addr, price=price, extra={"server": email_server, "free_perk": price == 0.0})
 
                 req_key = f"mtm_{int(time.time())}_{random.randint(1000, 9999)}"
                 mail_tokens_db[req_key] = {
@@ -1534,10 +1558,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             req_id = res.get("requestID") or res.get("id") or res.get("request_id")
 
         if email_addr and req_id:
+            if using_free_email_quota:
+                u_rec["free_email_count"] = max(0, int(u_rec.get("free_email_count", 0)) - 1)
             u_rec["balance"] = round(u_rec.get("balance", 0.0) - price, 4)
             u_rec["total_purchased"] = u_rec.get("total_purchased", 0) + 1
             u_rec["total_spent"] = round(u_rec.get("total_spent", 0.0) + price, 4)
-            await log_usage_action(user_id, "email", detail=email_addr, price=price, extra={"server": email_server})
+            await log_usage_action(user_id, "email", detail=email_addr, price=price, extra={"server": email_server, "free_perk": price == 0.0})
 
             req_id_str = str(req_id)
             mail_tokens_db[f"venus_{req_id_str}"] = {
@@ -1713,6 +1739,30 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         today_nums = get_today_usage(user_id, "number")
         today_emails = get_today_usage(user_id, "email")
         today_proxies = get_today_usage(user_id, "proxy")
+        now_ts = time.time()
+        perk_lines = []
+        free_nums = int(u_rec.get("free_number_count", 0) or 0)
+        free_em_cnt = int(u_rec.get("free_email_count", 0) or 0)
+        free_em_exp = float(u_rec.get("free_email_expires_at", 0.0) or 0.0)
+        prox_exp = float(u_rec.get("proxy_expires_at", 0.0) or 0.0)
+        prox_cnt = int(u_rec.get("proxy_remaining_count", 0) or 0)
+        if free_nums > 0:
+            perk_lines.append(f"   ├ 📱 Free Numbers: `{free_nums}`")
+        if free_em_exp > now_ts:
+            rem_em_h = round((free_em_exp - now_ts) / 3600, 1)
+            perk_lines.append(f"   ├ 📧 Free Email Time: `{rem_em_h}h` left")
+        if free_em_cnt > 0:
+            perk_lines.append(f"   ├ 📧 Free Emails: `{free_em_cnt}`")
+        if prox_exp > now_ts:
+            rem_pr_d = round((prox_exp - now_ts) / 86400, 1)
+            perk_lines.append(f"   ├ 🌐 Proxy Days: `{rem_pr_d}d` left")
+        if prox_cnt > 0:
+            perk_lines.append(f"   ├ 🌐 Proxy Quota: `{prox_cnt}` left")
+        perks_block = ""
+        if perk_lines:
+            perk_lines[-1] = perk_lines[-1].replace("├", "└", 1)
+            perks_block = "\n🎁 **Active Perks & Quotas:**\n" + "\n".join(perk_lines)
+
         profile_msg = (
             f"🎉 **Your Profile**\n"
             f"━━━━━━━━━━━━━━━━━━\n"
@@ -1726,6 +1776,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"   ├ 📧 Emails: `{today_emails}`\n"
             f"   └ 🌐 Proxies: `{today_proxies}`\n"
             f"📊 **Referrals:** {refs} ({ref_earn:.3f} USDT earned)"
+            f"{perks_block}"
         )
         
         profile_markup = InlineKeyboardMarkup([
@@ -1972,6 +2023,218 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"**Active Discounts:**\n{summary_block}\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"Select any menu or category below to apply or remove a percentage discount (0–100%):",
+            parse_mode="Markdown",
+            reply_markup=get_discount_menu_keyboard()
+        )
+        return
+
+    if text == "🎁 User Perks / Free Quota":
+        admin_states[user_id] = "WAITING_USER_PERK_CMD"
+        guide_msg = (
+            f"🎁 **User Perks & Custom Quota Manager**\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"Send a command in the format: `USER_ID ACTION +AMOUNT` or `-AMOUNT`\n\n"
+            f"📌 **Available Actions:**\n"
+            f"• `email_days +3` / `-1` → Add or deduct **Free Email Days**\n"
+            f"• `email_free +5` / `-2` → Add or deduct **Free Email Count**\n"
+            f"• `proxy_days +2` / `-1` → Add or deduct **Proxy Subscription Days**\n"
+            f"• `proxy_count +200` / `-50` → Add or deduct **Proxy Quantity Quota**\n"
+            f"• `num_free +3` / `-1` → Add or deduct **Free Number Count**\n\n"
+            f"💡 **Examples:**\n"
+            f"`123456789 email_days +3`\n"
+            f"`123456789 proxy_days +2`\n"
+            f"`123456789 proxy_count -50`\n"
+            f"`123456789 num_free +5`"
+        )
+        await update.message.reply_text(
+            guide_msg,
+            parse_mode="Markdown",
+            reply_markup=get_cancel_admin_keyboard()
+        )
+        return
+
+    if text == "📋 View User Perks":
+        now_ts = time.time()
+        perk_users = []
+        for uid_s, u_data in users_db.items():
+            f_num = int(u_data.get("free_number_count", 0) or 0)
+            f_em_c = int(u_data.get("free_email_count", 0) or 0)
+            f_em_e = float(u_data.get("free_email_expires_at", 0.0) or 0.0)
+            p_exp = float(u_data.get("proxy_expires_at", 0.0) or 0.0)
+            p_cnt = int(u_data.get("proxy_remaining_count", 0) or 0)
+            items = []
+            if f_num > 0:
+                items.append(f"📱 Free Nums: `{f_num}`")
+            if f_em_e > now_ts:
+                rem_d = round((f_em_e - now_ts) / 86400, 2)
+                items.append(f"📧 Free Email: `{rem_d}d`")
+            if f_em_c > 0:
+                items.append(f"📧 Free Email Count: `{f_em_c}`")
+            if p_exp > now_ts:
+                rem_pd = round((p_exp - now_ts) / 86400, 2)
+                items.append(f"🌐 Proxy Days: `{rem_pd}d`")
+            if p_cnt > 0:
+                items.append(f"🌐 Proxy Quota: `{p_cnt}`")
+            if items:
+                perk_users.append(f"🆔 `{uid_s}` → " + " | ".join(items))
+        if not perk_users:
+            await update.message.reply_text(
+                "ℹ️ No users currently have active free quotas or proxy subscriptions.",
+                reply_markup=get_discount_menu_keyboard()
+            )
+        else:
+            report_txt = "📋 **Users with Active Perks & Quotas:**\n━━━━━━━━━━━━━━━━━━━━\n" + "\n".join(perk_users)
+            await send_long_markdown(update.message, report_txt, reply_markup=get_discount_menu_keyboard())
+        return
+
+    if state == "WAITING_USER_PERK_CMD":
+        parts = text.strip().split()
+        if len(parts) != 3 or not parts[0].isdigit():
+            await update.message.reply_text(
+                "❌ Invalid format! Use: `USER_ID ACTION +AMOUNT`\nExample: `123456789 email_days +3`",
+                parse_mode="Markdown"
+            )
+            return
+
+        target_uid = int(parts[0])
+        action_key = parts[1].lower().strip()
+        val_str = parts[2].strip()
+
+        valid_actions = {"email_days", "email_free", "proxy_days", "proxy_count", "num_free"}
+        if action_key not in valid_actions:
+            await update.message.reply_text(
+                "❌ Unknown action! Valid actions: `email_days`, `email_free`, `proxy_days`, `proxy_count`, `num_free`.",
+                parse_mode="Markdown"
+            )
+            return
+
+        try:
+            delta_val = float(val_str) if action_key in {"email_days", "proxy_days"} else int(float(val_str))
+            if delta_val == 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("❌ Invalid amount! Provide a non-zero positive or negative number (e.g., `+3` or `-1`).", parse_mode="Markdown")
+            return
+
+        t_rec = get_user_record(target_uid)
+        now_ts = time.time()
+        user_notice_line = ""
+        admin_summary_line = ""
+
+        if action_key == "email_days":
+            curr_exp = float(t_rec.get("free_email_expires_at", 0.0) or 0.0)
+            base_ts = curr_exp if curr_exp > now_ts else now_ts
+            new_exp = base_ts + (delta_val * 86400.0)
+            if new_exp <= now_ts:
+                t_rec["free_email_expires_at"] = 0.0
+                rem_days = 0.0
+            else:
+                t_rec["free_email_expires_at"] = new_exp
+                rem_days = round((new_exp - now_ts) / 86400.0, 2)
+            sign_str = f"+{delta_val:g}" if delta_val > 0 else f"{delta_val:g}"
+            admin_summary_line = f"📧 **Free Email Days:** `{sign_str}d` (Remaining: `{rem_days}d`)"
+            user_notice_line = (
+                f"🎁 **Free Email Access Updated!**\n"
+                f"▫️ **Change:** `{sign_str} day(s)`\n"
+                f"▫️ **Remaining Free Email Time:** `{rem_days} day(s)`"
+            )
+
+        elif action_key == "email_free":
+            old_cnt = int(t_rec.get("free_email_count", 0) or 0)
+            new_cnt = max(0, old_cnt + int(delta_val))
+            t_rec["free_email_count"] = new_cnt
+            sign_str = f"+{int(delta_val)}" if delta_val > 0 else f"{int(delta_val)}"
+            admin_summary_line = f"📧 **Free Email Count:** `{sign_str}` (Total Remaining: `{new_cnt}`)"
+            user_notice_line = (
+                f"🎁 **Free Email Quota Updated!**\n"
+                f"▫️ **Change:** `{sign_str} email(s)`\n"
+                f"▫️ **Remaining Free Emails:** `{new_cnt}`"
+            )
+
+        elif action_key == "proxy_days":
+            curr_exp = float(t_rec.get("proxy_expires_at", 0.0) or 0.0)
+            base_ts = curr_exp if curr_exp > now_ts else now_ts
+            new_exp = base_ts + (delta_val * 86400.0)
+            if new_exp <= now_ts:
+                t_rec["proxy_expires_at"] = 0.0
+                rem_days = 0.0
+            else:
+                t_rec["proxy_expires_at"] = new_exp
+                proxy_list = proxies_db.get("proxies", [])
+                if not str(t_rec.get("active_proxy", "")).strip() and proxy_list:
+                    last_idx = t_rec.get("last_proxy_idx", -1)
+                    next_idx = (last_idx + 1) % len(proxy_list)
+                    t_rec["last_proxy_idx"] = next_idx
+                    t_rec["active_proxy"] = proxy_list[next_idx]
+                rem_days = round((new_exp - now_ts) / 86400.0, 2)
+            sign_str = f"+{delta_val:g}" if delta_val > 0 else f"{delta_val:g}"
+            admin_summary_line = f"🌐 **Proxy Subscription Days:** `{sign_str}d` (Remaining: `{rem_days}d`)"
+            user_notice_line = (
+                f"🌐 **Proxy Subscription Days Updated!**\n"
+                f"▫️ **Change:** `{sign_str} day(s)`\n"
+                f"▫️ **Remaining Proxy Days:** `{rem_days} day(s)`"
+            )
+
+        elif action_key == "proxy_count":
+            old_cnt = int(t_rec.get("proxy_remaining_count", 0) or 0)
+            new_cnt = max(0, old_cnt + int(delta_val))
+            t_rec["proxy_remaining_count"] = new_cnt
+            if new_cnt > 0:
+                proxy_list = proxies_db.get("proxies", [])
+                if not str(t_rec.get("active_proxy", "")).strip() and proxy_list:
+                    last_idx = t_rec.get("last_proxy_idx", -1)
+                    next_idx = (last_idx + 1) % len(proxy_list)
+                    t_rec["last_proxy_idx"] = next_idx
+                    t_rec["active_proxy"] = proxy_list[next_idx]
+            sign_str = f"+{int(delta_val)}" if delta_val > 0 else f"{int(delta_val)}"
+            admin_summary_line = f"🌐 **Proxy Quantity Quota:** `{sign_str}` (Total Remaining: `{new_cnt}`)"
+            user_notice_line = (
+                f"🌐 **Proxy Quantity Quota Updated!**\n"
+                f"▫️ **Change:** `{sign_str} proxy(s)`\n"
+                f"▫️ **Remaining Proxy Deliveries:** `{new_cnt}`"
+            )
+
+        elif action_key == "num_free":
+            old_cnt = int(t_rec.get("free_number_count", 0) or 0)
+            new_cnt = max(0, old_cnt + int(delta_val))
+            t_rec["free_number_count"] = new_cnt
+            sign_str = f"+{int(delta_val)}" if delta_val > 0 else f"{int(delta_val)}"
+            admin_summary_line = f"📱 **Free Number Count:** `{sign_str}` (Total Remaining: `{new_cnt}`)"
+            user_notice_line = (
+                f"📱 **Free Number Quota Updated!**\n"
+                f"▫️ **Change:** `{sign_str} number(s)`\n"
+                f"▫️ **Remaining Free Numbers:** `{new_cnt}`"
+            )
+
+        history_db.append({
+            "type": "admin_user_perk",
+            "user_id": target_uid,
+            "action": action_key,
+            "delta": delta_val,
+            "ts": now_ts,
+            "date": get_today_iran_str(),
+            "date_iran": datetime.fromtimestamp(now_ts, IRAN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        })
+        await save_db_async("users", users_db)
+        await save_db_async("history", history_db)
+        admin_states.pop(user_id, None)
+
+        notified = False
+        try:
+            await context.bot.send_message(
+                chat_id=target_uid,
+                text=f"🔔 **ACCOUNT PERK NOTIFICATION**\n━━━━━━━━━━━━━━━━━━━━\n{user_notice_line}",
+                parse_mode="Markdown"
+            )
+            notified = True
+        except Exception as e:
+            logging.warning(f"Could not notify user {target_uid} about perk change: {e}")
+
+        notify_txt = "📩 User notified." if notified else "⚠️ Saved, but user could not be messaged."
+        await update.message.reply_text(
+            f"✅ **Updated User `{target_uid}`**\n"
+            f"{admin_summary_line}\n"
+            f"{notify_txt}",
             parse_mode="Markdown",
             reply_markup=get_discount_menu_keyboard()
         )
@@ -3414,9 +3677,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action.startswith("buy_country_") or action.startswith("buy_another_"):
         is_buy_another = action.startswith("buy_another_")
         country = action.replace("buy_another_", "") if is_buy_another else action.replace("buy_country_", "")
-        price = get_country_effective_price(country)
+        free_num_credits = int(u_rec.get("free_number_count", 0) or 0)
+        used_free_num_credit = free_num_credits > 0
+        price = 0.0 if used_free_num_credit else get_country_effective_price(country)
         
-        if u_rec.get("balance", 0.0) < price:
+        if price > 0 and u_rec.get("balance", 0.0) < price:
             await query.answer(f"❌ Insufficient balance!\nPrice: ${price:.3f} USD\nYour Balance: ${u_rec.get('balance', 0.0):.3f} USD", show_alert=True)
             return
 
@@ -3436,14 +3701,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if num_str not in data["used_numbers"]:
                 data["used_numbers"].append(num_str)
         
+        if used_free_num_credit:
+            u_rec["free_number_count"] = max(0, free_num_credits - 1)
         u_rec["balance"] = round(u_rec["balance"] - price, 4)
-        await log_usage_action(user_id, "number", detail=num_str, price=price, extra={"country": country})
+        await log_usage_action(user_id, "number", detail=num_str, price=price, extra={"country": country, "free_perk": used_free_num_credit})
         
         item["status"] = "used"
         item["user_id"] = user_id
         item["assigned_at"] = time.time()
         item["has_code"] = False
         item["paid_price"] = price
+        item["used_free_credit"] = used_free_num_credit
         d_st = get_daily_stats()
         d_st[country]["assigned"] = d_st[country].get("assigned", 0) + 1
         await save_db_async("config", config_db)
@@ -3517,7 +3785,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         refund_amount = item.get("paid_price", get_country_effective_price(country))
-        u_rec["balance"] = round(u_rec.get("balance", 0.0) + refund_amount, 4)
+        if item.get("used_free_credit", False):
+            u_rec["free_number_count"] = int(u_rec.get("free_number_count", 0) or 0) + 1
+        else:
+            u_rec["balance"] = round(u_rec.get("balance", 0.0) + refund_amount, 4)
         u_rec["canceled_count"] = u_rec.get("canceled_count", 0) + 1
         await save_db_async("users", users_db)
         
@@ -3542,7 +3813,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await save_db_async("config", config_db)
         await save_db_async("data", data)
         
-        await safe_edit_message_text(query, f"❌ **CANCELED**\n\n💰 `${refund_amount:.3f} USD` refunded.\n💵 Balance: `${u_rec['balance']:.3f} USD`", parse_mode="Markdown")
+        refund_note = "🎁 `1 Free Number` credit restored." if item.get("used_free_credit", False) else f"💰 `${refund_amount:.3f} USD` refunded."
+        await safe_edit_message_text(query, f"❌ **CANCELED**\n\n{refund_note}\n💵 Balance: `${u_rec['balance']:.3f} USD`", parse_mode="Markdown")
         await query.answer("✅ Canceled!")
         return
 
