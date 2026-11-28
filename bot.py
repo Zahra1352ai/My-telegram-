@@ -83,6 +83,133 @@ SUPPORT_USERNAME = "@GlobalNumSupport" # For support button
 
 fake_en = Faker('en_US')
 fake_zh = Faker('zh_CN')
+_faker_cache = {
+    'en_US': fake_en,
+    'zh_CN': fake_zh,
+}
+
+COUNTRY_LOCALE_MAP = {
+    "usa": "en_US", "us": "en_US", "united states": "en_US", "america": "en_US",
+    "uk": "en_GB", "united kingdom": "en_GB", "england": "en_GB", "britain": "en_GB",
+    "canada": "en_CA",
+    "australia": "en_AU",
+    "china": "zh_CN", "cn": "zh_CN",
+    "taiwan": "zh_TW",
+    "france": "fr_FR", "fr": "fr_FR", "french": "fr_FR",
+    "germany": "de_DE", "de": "de_DE", "deutschland": "de_DE",
+    "spain": "es_ES", "es": "es_ES",
+    "mexico": "es_MX",
+    "italy": "it_IT", "it": "it_IT",
+    "russia": "ru_RU", "ru": "ru_RU",
+    "iran": "fa_IR", "ir": "fa_IR", "persia": "fa_IR",
+    "turkey": "tr_TR", "tr": "tr_TR", "turkiye": "tr_TR",
+    "japan": "ja_JP", "jp": "ja_JP",
+    "korea": "ko_KR", "south korea": "ko_KR", "kr": "ko_KR",
+    "india": "en_IN", "in": "en_IN",
+    "brazil": "pt_BR", "br": "pt_BR",
+    "portugal": "pt_PT", "pt": "pt_PT",
+    "netherlands": "nl_NL", "nl": "nl_NL", "holland": "nl_NL",
+    "poland": "pl_PL", "pl": "pl_PL",
+    "ukraine": "uk_UA", "ua": "uk_UA",
+    "sweden": "sv_SE", "se": "sv_SE",
+    "norway": "no_NO", "no": "no_NO",
+    "denmark": "da_DK", "dk": "da_DK",
+    "finland": "fi_FI", "fi": "fi_FI",
+    "romania": "ro_RO", "ro": "ro_RO",
+    "czech": "cs_CZ", "czech republic": "cs_CZ",
+    "greece": "el_GR", "gr": "el_GR",
+    "hungary": "hu_HU", "hu": "hu_HU",
+    "indonesia": "id_ID", "id": "id_ID",
+    "vietnam": "vi_VN", "vn": "vi_VN",
+    "thailand": "th_TH", "th": "th_TH",
+    "saudi": "ar_SA", "saudi arabia": "ar_SA", "uae": "ar_AE", "emirates": "ar_AE", "egypt": "ar_EG", "iraq": "ar_IQ",
+    "israel": "he_IL", "il": "he_IL",
+    "philippines": "fil_PH", "ph": "fil_PH",
+    "malaysia": "ms_MY", "my": "ms_MY",
+    "argentina": "es_AR", "colombia": "es_CO", "chile": "es_CL",
+}
+
+PREFIX_LOCALE_MAP = {
+    "1": "en_US",
+    "7": "ru_RU",
+    "20": "ar_EG",
+    "27": "en_ZA",
+    "30": "el_GR",
+    "31": "nl_NL",
+    "33": "fr_FR",
+    "34": "es_ES",
+    "36": "hu_HU",
+    "39": "it_IT",
+    "40": "ro_RO",
+    "44": "en_GB",
+    "45": "da_DK",
+    "46": "sv_SE",
+    "47": "no_NO",
+    "48": "pl_PL",
+    "49": "de_DE",
+    "52": "es_MX",
+    "54": "es_AR",
+    "55": "pt_BR",
+    "56": "es_CL",
+    "57": "es_CO",
+    "60": "ms_MY",
+    "61": "en_AU",
+    "62": "id_ID",
+    "63": "fil_PH",
+    "66": "th_TH",
+    "81": "ja_JP",
+    "82": "ko_KR",
+    "84": "vi_VN",
+    "86": "zh_CN",
+    "90": "tr_TR",
+    "91": "en_IN",
+    "98": "fa_IR",
+    "351": "pt_PT",
+    "358": "fi_FI",
+    "380": "uk_UA",
+    "420": "cs_CZ",
+    "886": "zh_TW",
+    "966": "ar_SA",
+    "971": "ar_AE",
+    "972": "he_IL",
+}
+
+def resolve_country_locale(country: str, prefix: str = "", label: str = "") -> str:
+    candidates = [
+        str(country or "").strip(),
+        str(label or "").strip(),
+    ]
+    cleaned_tokens = []
+    for raw in candidates:
+        no_emoji = re.sub(r'[^\w\s+-]', ' ', raw).strip().lower()
+        no_emoji = re.sub(r'\+\d+', '', no_emoji).strip()
+        if no_emoji:
+            cleaned_tokens.append(no_emoji)
+            cleaned_tokens.extend(no_emoji.split())
+
+    for tok in cleaned_tokens:
+        if tok in COUNTRY_LOCALE_MAP:
+            return COUNTRY_LOCALE_MAP[tok]
+
+    pref = re.sub(r'\D', '', str(prefix or ""))
+    if pref and pref in PREFIX_LOCALE_MAP:
+        return PREFIX_LOCALE_MAP[pref]
+
+    return "en_US"
+
+def get_faker_for_country(country: str) -> Faker:
+    cfg = get_country_config(country) if "get_country_config" in globals() else {}
+    locale = str(cfg.get("locale", "")).strip() or resolve_country_locale(
+        country,
+        prefix=str(cfg.get("prefix", "")),
+        label=str(cfg.get("label", ""))
+    )
+    if locale not in _faker_cache:
+        try:
+            _faker_cache[locale] = Faker(locale)
+        except Exception:
+            _faker_cache[locale] = fake_en
+    return _faker_cache[locale]
 
 # ==========================================
 # SQLite Database Management
@@ -147,7 +274,8 @@ DEFAULT_COUNTRY_SETTINGS = {
         "upload_label": "🇺🇸 USA (Upload)",
         "otp_digits": 5,
         "strip_prefix": True,
-        "prefix": "1"
+        "prefix": "1",
+        "locale": "en_US"
     },
     "China": {
         "label": "🇨🇳 China",
@@ -155,15 +283,17 @@ DEFAULT_COUNTRY_SETTINGS = {
         "upload_label": "🇨🇳 China (Upload)",
         "otp_digits": 6,
         "strip_prefix": True,
-        "prefix": "86"
+        "prefix": "86",
+        "locale": "zh_CN"
     },
     "Canada": {
         "label": "🇨🇦 Canada",
-        "btn_text": "🇨🇦 Canada (+1)",
+        "btn_text": "🇨🇦 Canada +1 Telegram",
         "upload_label": "🇨🇦 Canada (Upload)",
         "otp_digits": 5,
         "strip_prefix": True,
-        "prefix": "1"
+        "prefix": "1",
+        "locale": "en_CA"
     }
 }
 
@@ -315,6 +445,18 @@ def get_country_config(country_key):
         "strip_prefix": False,
         "prefix": ""
     }
+
+def format_country_with_prefix(country_key: str) -> str:
+    cfg = get_country_config(country_key)
+    label = str(cfg.get("label") or country_key).strip()
+    pref = re.sub(r'\D', '', str(cfg.get("prefix", "")))
+    if not pref:
+        btn_m = re.search(r'\+(\d+)', str(cfg.get("btn_text", "")))
+        if btn_m:
+            pref = btn_m.group(1)
+    if pref and f"+{pref}" not in label:
+        return f"{label} (+{pref})"
+    return label
 
 def find_country_by_upload_text(text):
     for c_key in get_all_country_keys():
@@ -580,12 +722,21 @@ def create_backup_zip():
         return backup_filename
 
 def generate_unique_name_sync(country):
+    fk = get_faker_for_country(country)
+    cfg = get_country_config(country)
+    loc = str(cfg.get("locale", "")).strip() or resolve_country_locale(
+        country,
+        prefix=str(cfg.get("prefix", "")),
+        label=str(cfg.get("label", ""))
+    )
+    is_cjk = loc in {"zh_CN", "zh_TW", "ja_JP"}
     for _ in range(500):
-        if country == "China":
-            name = f"{fake_zh.first_name()} {fake_zh.last_name()}"
+        if is_cjk:
+            name = f"{fk.last_name()}{fk.first_name()}"
         else:
-            name = f"{fake_en.first_name()} {fake_en.last_name()}"
-        if name not in used_names_set:
+            name = f"{fk.first_name()} {fk.last_name()}"
+        name = name.strip()
+        if name and name not in used_names_set:
             used_names_set.add(name)
             data["used_names"].append(name)
             return name
@@ -1139,13 +1290,17 @@ def build_country_selection_markup():
         free_cnt = len([n for n in data.get(c_key, []) if n.get("status") == "free" and str(n.get("number", "")) not in used_numbers_set])
         if free_cnt > 0:
             cfg = get_country_config(c_key)
+            raw_btn = cfg.get('btn_text', cfg.get('label', c_key))
+            pref = re.sub(r'\D', '', str(cfg.get('prefix', '')))
+            if pref and f"+{pref}" not in raw_btn:
+                raw_btn = f"{cfg.get('label', c_key)} +{pref}"
             base_p = float(config_db.get("prices", {}).get(c_key, 0.175))
             eff_p = get_country_effective_price(c_key)
             disc_pct = get_discount_percent(f"country_{c_key}")
             if disc_pct > 0 and eff_p < base_p:
-                btn_label = f"{cfg.get('btn_text', cfg.get('label', c_key))} USD {eff_p:.3f} (-{disc_pct:g}%)"
+                btn_label = f"{raw_btn} USD {eff_p:.3f} (-{disc_pct:g}%)"
             else:
-                btn_label = f"{cfg.get('btn_text', cfg.get('label', c_key))} USD {eff_p:.3f}"
+                btn_label = f"{raw_btn} USD {eff_p:.3f}"
             buttons.append([InlineKeyboardButton(btn_label, callback_data=f"buy_country_{c_key}")])
     if not buttons:
         return None
@@ -2167,45 +2322,32 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=get_cancel_admin_keyboard()
             )
         elif text == "📌 Keep Prefix":
-            cfg_draft = pending_new_country.pop(user_id, {})
-            c_key = cfg_draft["key"]
-            new_cfg = {
-                "label": cfg_draft["label"],
-                "btn_text": cfg_draft["btn_text"],
-                "upload_label": cfg_draft["upload_label"],
-                "price": cfg_draft["price"],
-                "otp_digits": cfg_draft["otp_digits"],
-                "strip_prefix": False,
-                "prefix": ""
-            }
-            config_db["custom_countries"][c_key] = new_cfg
-            config_db["prices"][c_key] = new_cfg["price"]
-            config_db.setdefault("base_costs", {}).setdefault(c_key, round(new_cfg["price"] * 0.6, 4))
-            if c_key not in data:
-                data[c_key] = []
-            get_daily_stats()
-            await save_all_dbs_async()
-            admin_states.pop(user_id, None)
+            pending_new_country[user_id]["strip_prefix"] = False
+            admin_states[user_id] = "NEW_COUNTRY_PREFIX_VAL"
             await update.message.reply_text(
-                f"✅ New menu **{new_cfg['label']}** created and added to **Buy Number** and **Add Numbers**.\n"
-                f"▫️ Price: `${new_cfg['price']:.3f}` | OTP: `{new_cfg['otp_digits']}` digits | Strip Prefix: No",
+                "🔢 Enter the country calling code/prefix to show next to the country name (e.g., `33` for France, `971` for UAE, or `0` if none):",
                 parse_mode="Markdown",
-                reply_markup=get_admin_keyboard()
+                reply_markup=get_cancel_admin_keyboard()
             )
         return
 
     if state == "NEW_COUNTRY_PREFIX_VAL":
-        prefix_clean = re.sub(r'\D', '', text.strip())
+        raw_pref = re.sub(r'\D', '', text.strip())
+        prefix_clean = "" if raw_pref in ["", "0"] else raw_pref
         cfg_draft = pending_new_country.pop(user_id, {})
         c_key = cfg_draft["key"]
+        strip_flag = bool(cfg_draft.get("strip_prefix", False) and prefix_clean)
+        btn_txt = f"{cfg_draft['label']} +{prefix_clean} Telegram" if prefix_clean else cfg_draft["btn_text"]
+        detected_locale = resolve_country_locale(c_key, prefix=prefix_clean, label=cfg_draft["label"])
         new_cfg = {
             "label": cfg_draft["label"],
-            "btn_text": cfg_draft["btn_text"],
+            "btn_text": btn_txt,
             "upload_label": cfg_draft["upload_label"],
             "price": cfg_draft["price"],
             "otp_digits": cfg_draft["otp_digits"],
-            "strip_prefix": bool(prefix_clean),
-            "prefix": prefix_clean
+            "strip_prefix": strip_flag,
+            "prefix": prefix_clean,
+            "locale": detected_locale
         }
         config_db["custom_countries"][c_key] = new_cfg
         config_db["prices"][c_key] = new_cfg["price"]
@@ -2216,8 +2358,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await save_all_dbs_async()
         admin_states.pop(user_id, None)
         await update.message.reply_text(
-            f"✅ New menu **{new_cfg['label']}** created and added to **Buy Number** and **Add Numbers**.\n"
-            f"▫️ Price: `${new_cfg['price']:.3f}` | OTP: `{new_cfg['otp_digits']}` digits | Stripped Prefix: `{prefix_clean or 'None'}`",
+            f"✅ New menu **{format_country_with_prefix(c_key)}** created and added to **Buy Number** and **Add Numbers**.\n"
+            f"▫️ Price: `${new_cfg['price']:.3f}` | OTP: `{new_cfg['otp_digits']}` digits | Prefix: `+{prefix_clean or 'None'}` | Locale: `{detected_locale}`",
             parse_mode="Markdown",
             reply_markup=get_admin_keyboard()
         )
@@ -3310,7 +3452,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Send one-time low stock alert to admin when total free numbers reach 20
         await check_and_notify_low_stock(context.bot)
 
-        flag = get_country_config(country).get("label", country)
+        country_display = format_country_with_prefix(country)
         now_ts = time.time()
         proxy_footer = ""
         if has_active_proxy_membership(u_rec, now_ts):
@@ -3330,7 +3472,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         num_msg = (
             f"📱 **NUMBER ASSIGNED**\n\n"
-            f"🌍 **Country :** {flag} **{country}**\n"
+            f"🌍 **Country :** **{country_display}**\n"
             f"📞 **Number :** `{item['number']}`\n"
             f"💵 **Price :** `${price:.3f} USD`\n\n"
             f"⏳ *You have 10 minutes to receive the OTP.*\n\n"
@@ -3443,13 +3585,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await save_db_async("data", data)
                     await save_db_async("users", users_db)
                 
-                flag = get_country_config(country).get("label", country)
+                country_display = format_country_with_prefix(country)
                 identity_name = item.get("identity") or await get_unique_name(country)
                 
                 otp_msg = (
                     f"⚡ **INSTANT OTP NOTIFICATION**\n\n"
                     f"📩 **YOUR OTP RECEIVED**\n\n"
-                    f"🌐 **Country :** {flag} **{country}**\n"
+                    f"🌐 **Country :** **{country_display}**\n"
                     f"📱 **Number :** `{item['number']}`\n"
                     f"🔐 **Your TG OTP :** `{sms_code}`\n"
                     f"👤 **Account Name :** `{identity_name}`"
