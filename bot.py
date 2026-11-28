@@ -2031,16 +2031,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text == "🎁 User Perks / Free Quota":
         admin_states[user_id] = "WAITING_USER_PERK_CMD"
         guide_msg = (
-            f"🎁 **مدیریت سریع اعتبار کاربران**\n"
+            f"🎁 **User Perks & Custom Quota Manager**\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"فرمت دستور:\n"
-            f"`[آیدی کاربر] [em|pr|num] [تعداد با +/-] [day اختیاری] [نام کشور اختیاری برای num]`\n\n"
-            f"📌 **قوانین:**\n"
-            f"• نام کوتاه بخش‌ها: `em` (ایمیل)، `pr` (پروکسی)، `num` (شماره)\n"
-            f"• اگر قبل عدد `-` بگذاری یعنی **کم شود**، نگذاری یعنی **اضافه شود**\n"
-            f"• اگر جلوی عدد `day` بنویسی یعنی **بر اساس روز**، ننویسی یعنی **تعداد**\n"
-            f"• جلوی `num` نام کشور بنویسی یعنی **همان کشور**، ننویسی یعنی **کلاً**\n\n"
-            f"💡 **مثال‌ها:**\n"
+            f"Command format:\n"
+            f"`USER_ID [em|pr|num] [+/-AMOUNT] [optional day] [optional country for num]`\n\n"
+            f"📌 **Rules:**\n"
+            f"• Short keys: `em` (Email), `pr` (Proxy), `num` (Number)\n"
+            f"• Prefix `-` deducts quota/days; omitting `-` adds quota/days\n"
+            f"• Add `day` after amount for **day-based** duration; omit `day` for **count-based** quota\n"
+            f"• For `num`, add a country name for **that country**; omit for **all countries**\n\n"
+            f"💡 **Examples:**\n"
             f"`123456789 em 5`\n"
             f"`123456789 pr 3 day`\n"
             f"`123456789 pr -1 day`\n"
@@ -2092,7 +2092,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts = text.strip().split()
         if len(parts) < 3 or not parts[0].isdigit():
             await update.message.reply_text(
-                "❌ فرمت نامعتبر است!\nمثال‌ها:\n`123456789 em 5`\n`123456789 pr -2 day`\n`123456789 num 4 iran`\n`123456789 num 3`",
+                "❌ Invalid format!\nExamples:\n`123456789 em 5`\n`123456789 pr -2 day`\n`123456789 num 4 iran`\n`123456789 num 3`",
                 parse_mode="Markdown"
             )
             return
@@ -2101,7 +2101,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         item_short = parts[1].lower().strip()
         if item_short not in {"em", "pr", "num"}:
             await update.message.reply_text(
-                "❌ بخش دوم باید یکی از موارد کوتاه زیر باشد:\n• `em` (ایمیل)\n• `pr` (پروکسی)\n• `num` (شماره)",
+                "❌ Second argument must be one of: `em` (Email), `pr` (Proxy), `num` (Number).",
                 parse_mode="Markdown"
             )
             return
@@ -2117,7 +2117,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             if not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", amt_tok):
                 await update.message.reply_text(
-                    "❌ بخش سوم باید عدد (مثل `5` یا `-3`) و در صورت نیاز `day` باشد (مثل `5 day` یا `5day`).",
+                    "❌ Third argument must be a number (e.g., `5` or `-3`) with optional `day` (e.g., `5 day` or `5day`).",
                     parse_mode="Markdown"
                 )
                 return
@@ -2130,7 +2130,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if rest_toks:
             if item_short != "num":
                 await update.message.reply_text(
-                    "❌ نام کشور فقط برای `num` (شماره) کاربرد دارد.",
+                    "❌ Country name is only supported for `num` (Number).",
                     parse_mode="Markdown"
                 )
                 return
@@ -2141,7 +2141,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if delta_val == 0:
                 raise ValueError
         except ValueError:
-            await update.message.reply_text("❌ مقدار نمی‌تواند صفر باشد.", parse_mode="Markdown")
+            await update.message.reply_text("❌ Amount cannot be zero.", parse_mode="Markdown")
             return
 
         t_rec = get_user_record(target_uid)
@@ -2163,11 +2163,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     t_rec["free_email_expires_at"] = new_exp
                     rem_days = round((new_exp - now_ts) / 86400.0, 2)
                 sign_str = f"+{delta_val:g}" if delta_val > 0 else f"{delta_val:g}"
-                admin_summary_line = f"📧 **ایمیل (`em`) [روزانه]:** `{sign_str} روز` (باقی‌مانده: `{rem_days} روز`)"
+                admin_summary_line = f"📧 **Email (`em`) [Daily]:** `{sign_str}d` (Remaining: `{rem_days}d`)"
                 user_notice_line = (
-                    f"🎁 **اعتبار روزانه ایمیل (`em`) تغییر کرد!**\n"
-                    f"▫️ **تغییر:** `{sign_str} روز`\n"
-                    f"▫️ **باقی‌مانده:** `{rem_days} روز`"
+                    f"🎁 **Free Email Daily Access Updated!**\n"
+                    f"▫️ **Change:** `{sign_str} day(s)`\n"
+                    f"▫️ **Remaining Free Email Time:** `{rem_days} day(s)`"
                 )
             else:
                 action_key = "email_free"
@@ -2175,11 +2175,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 new_cnt = max(0, old_cnt + int(delta_val))
                 t_rec["free_email_count"] = new_cnt
                 sign_str = f"+{int(delta_val)}" if delta_val > 0 else f"{int(delta_val)}"
-                admin_summary_line = f"📧 **ایمیل (`em`) [تعداد]:** `{sign_str}` (موجودی جدید: `{new_cnt}`)"
+                admin_summary_line = f"📧 **Email (`em`) [Count]:** `{sign_str}` (Total Remaining: `{new_cnt}`)"
                 user_notice_line = (
-                    f"🎁 **تعداد ایمیل رایگان (`em`) تغییر کرد!**\n"
-                    f"▫️ **تغییر:** `{sign_str}`\n"
-                    f"▫️ **موجودی جدید:** `{new_cnt}`"
+                    f"🎁 **Free Email Quota Updated!**\n"
+                    f"▫️ **Change:** `{sign_str} email(s)`\n"
+                    f"▫️ **Remaining Free Emails:** `{new_cnt}`"
                 )
 
         elif item_short == "pr":
@@ -2201,11 +2201,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         t_rec["active_proxy"] = proxy_list[next_idx]
                     rem_days = round((new_exp - now_ts) / 86400.0, 2)
                 sign_str = f"+{delta_val:g}" if delta_val > 0 else f"{delta_val:g}"
-                admin_summary_line = f"🌐 **پروکسی (`pr`) [روزانه]:** `{sign_str} روز` (باقی‌مانده: `{rem_days} روز`)"
+                admin_summary_line = f"🌐 **Proxy (`pr`) [Daily]:** `{sign_str}d` (Remaining: `{rem_days}d`)"
                 user_notice_line = (
-                    f"🌐 **اعتبار روزانه پروکسی (`pr`) تغییر کرد!**\n"
-                    f"▫️ **تغییر:** `{sign_str} روز`\n"
-                    f"▫️ **باقی‌مانده:** `{rem_days} روز`"
+                    f"🌐 **Proxy Subscription Days Updated!**\n"
+                    f"▫️ **Change:** `{sign_str} day(s)`\n"
+                    f"▫️ **Remaining Proxy Days:** `{rem_days} day(s)`"
                 )
             else:
                 action_key = "proxy_count"
@@ -2220,11 +2220,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         t_rec["last_proxy_idx"] = next_idx
                         t_rec["active_proxy"] = proxy_list[next_idx]
                 sign_str = f"+{int(delta_val)}" if delta_val > 0 else f"{int(delta_val)}"
-                admin_summary_line = f"🌐 **پروکسی (`pr`) [تعداد]:** `{sign_str}` (موجودی جدید: `{new_cnt}`)"
+                admin_summary_line = f"🌐 **Proxy (`pr`) [Count]:** `{sign_str}` (Total Remaining: `{new_cnt}`)"
                 user_notice_line = (
-                    f"🌐 **تعداد اعتبار پروکسی (`pr`) تغییر کرد!**\n"
-                    f"▫️ **تغییر:** `{sign_str}`\n"
-                    f"▫️ **موجودی جدید:** `{new_cnt}`"
+                    f"🌐 **Proxy Quantity Quota Updated!**\n"
+                    f"▫️ **Change:** `{sign_str} proxy(s)`\n"
+                    f"▫️ **Remaining Proxy Deliveries:** `{new_cnt}`"
                 )
 
         elif item_short == "num":
@@ -2236,11 +2236,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 new_cnt = max(0, old_cnt + int(delta_val))
                 t_rec["free_number_by_country"][norm_c] = new_cnt
                 sign_str = f"+{int(delta_val)}" if delta_val > 0 else f"{int(delta_val)}"
-                admin_summary_line = f"📱 **شماره (`num`) [{country_filter}]:** `{sign_str}` (موجودی جدید: `{new_cnt}`)"
+                admin_summary_line = f"📱 **Number (`num`) [{country_filter}]:** `{sign_str}` (Total Remaining: `{new_cnt}`)"
                 user_notice_line = (
-                    f"📱 **اعتبار شماره (`num`) برای کشور `{country_filter}` تغییر کرد!**\n"
-                    f"▫️ **تغییر:** `{sign_str}`\n"
-                    f"▫️ **موجودی جدید:** `{new_cnt}`"
+                    f"📱 **Free Number Quota ({country_filter}) Updated!**\n"
+                    f"▫️ **Change:** `{sign_str} number(s)`\n"
+                    f"▫️ **Remaining Free Numbers ({country_filter}):** `{new_cnt}`"
                 )
             else:
                 action_key = "num_free"
@@ -2248,11 +2248,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 new_cnt = max(0, old_cnt + int(delta_val))
                 t_rec["free_number_count"] = new_cnt
                 sign_str = f"+{int(delta_val)}" if delta_val > 0 else f"{int(delta_val)}"
-                admin_summary_line = f"📱 **شماره (`num`) [کلاً]:** `{sign_str}` (موجودی جدید: `{new_cnt}`)"
+                admin_summary_line = f"📱 **Number (`num`) [All]:** `{sign_str}` (Total Remaining: `{new_cnt}`)"
                 user_notice_line = (
-                    f"📱 **اعتبار کلی شماره (`num`) تغییر کرد!**\n"
-                    f"▫️ **تغییر:** `{sign_str}`\n"
-                    f"▫️ **موجودی جدید:** `{new_cnt}`"
+                    f"📱 **Free Number Quota Updated!**\n"
+                    f"▫️ **Change:** `{sign_str} number(s)`\n"
+                    f"▫️ **Remaining Free Numbers:** `{new_cnt}`"
                 )
 
         history_db.append({
@@ -2274,16 +2274,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await context.bot.send_message(
                 chat_id=target_uid,
-                text=f"🔔 **اعلان تغییر اعتبار حساب**\n━━━━━━━━━━━━━━━━━━━━\n{user_notice_line}",
+                text=f"🔔 **ACCOUNT PERK NOTIFICATION**\n━━━━━━━━━━━━━━━━━━━━\n{user_notice_line}",
                 parse_mode="Markdown"
             )
             notified = True
         except Exception as e:
             logging.warning(f"Could not notify user {target_uid} about perk change: {e}")
 
-        notify_txt = "📩 به کاربر اطلاع داده شد." if notified else "⚠️ ذخیره شد، اما امکان ارسال پیام به کاربر نبود."
+        notify_txt = "📩 User notified." if notified else "⚠️ Saved, but user could not be messaged."
         await update.message.reply_text(
-            f"✅ **اعتبار کاربر `{target_uid}` به‌روزرسانی شد**\n"
+            f"✅ **Updated User `{target_uid}`**\n"
             f"{admin_summary_line}\n"
             f"{notify_txt}",
             parse_mode="Markdown",
