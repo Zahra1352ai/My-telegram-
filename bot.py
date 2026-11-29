@@ -831,6 +831,15 @@ def has_active_proxy_membership(u_rec, now_ts=None):
     rem_cnt = int(u_rec.get("proxy_remaining_count", 0) or 0)
     return exp_ts > now_ts or rem_cnt > 0
 
+def get_next_sequential_proxy():
+    proxy_list = proxies_db.get("proxies", [])
+    if not proxy_list:
+        return ""
+    last_idx = int(proxies_db.get("global_last_idx", -1))
+    next_idx = (last_idx + 1) % len(proxy_list)
+    proxies_db["global_last_idx"] = next_idx
+    return str(proxy_list[next_idx]).strip()
+
 def get_today_iran_str():
     return datetime.now(IRAN_TZ).strftime('%Y-%m-%d')
 
@@ -2193,12 +2202,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     rem_days = 0.0
                 else:
                     t_rec["proxy_expires_at"] = new_exp
-                    proxy_list = proxies_db.get("proxies", [])
-                    if not str(t_rec.get("active_proxy", "")).strip() and proxy_list:
-                        last_idx = t_rec.get("last_proxy_idx", -1)
-                        next_idx = (last_idx + 1) % len(proxy_list)
-                        t_rec["last_proxy_idx"] = next_idx
-                        t_rec["active_proxy"] = proxy_list[next_idx]
+
                     rem_days = round((new_exp - now_ts) / 86400.0, 2)
                 sign_str = f"+{delta_val:g}" if delta_val > 0 else f"{delta_val:g}"
                 admin_summary_line = f"🌐 **Proxy (`pr`) [Daily]:** `{sign_str}d` (Remaining: `{rem_days}d`)"
@@ -2212,13 +2216,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 old_cnt = int(t_rec.get("proxy_remaining_count", 0) or 0)
                 new_cnt = max(0, old_cnt + int(delta_val))
                 t_rec["proxy_remaining_count"] = new_cnt
-                if new_cnt > 0:
-                    proxy_list = proxies_db.get("proxies", [])
-                    if not str(t_rec.get("active_proxy", "")).strip() and proxy_list:
-                        last_idx = t_rec.get("last_proxy_idx", -1)
-                        next_idx = (last_idx + 1) % len(proxy_list)
-                        t_rec["last_proxy_idx"] = next_idx
-                        t_rec["active_proxy"] = proxy_list[next_idx]
+
                 sign_str = f"+{int(delta_val)}" if delta_val > 0 else f"{int(delta_val)}"
                 admin_summary_line = f"🌐 **Proxy (`pr`) [Count]:** `{sign_str}` (Total Remaining: `{new_cnt}`)"
                 user_notice_line = (
@@ -2419,6 +2417,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not new_proxies:
             await update.message.reply_text("❌ No valid proxy found. Please try again.")
             return
+        if not proxies_db.get("proxies"):
+            proxies_db["global_last_idx"] = -1
         proxies_db.setdefault("proxies", []).extend(new_proxies)
         await save_db_async("proxies", proxies_db)
         admin_states.pop(user_id, None)
@@ -2445,7 +2445,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if text == "🗑 Delete All Proxies":
         proxies_db["proxies"] = []
+        proxies_db["global_last_idx"] = -1
+        for uid_k in users_db:
+            if isinstance(users_db[uid_k], dict):
+                users_db[uid_k]["active_proxy"] = ""
+                users_db[uid_k]["last_proxy_idx"] = -1
         await save_db_async("proxies", proxies_db)
+        await save_db_async("users", users_db)
         await update.message.reply_text("✅ All proxies have been deleted.", reply_markup=get_proxy_admin_keyboard())
         return
 
@@ -3672,11 +3678,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         now_ts = time.time()
-        if not str(u_rec.get("active_proxy", "")).strip():
-            last_idx = u_rec.get("last_proxy_idx", -1)
-            next_idx = (last_idx + 1) % len(proxy_list)
-            u_rec["last_proxy_idx"] = next_idx
-            u_rec["active_proxy"] = proxy_list[next_idx]
 
         u_rec["active_proxy_plan"] = pm_label
         u_rec["proxy_subscribed_at"] = now_ts
@@ -3775,14 +3776,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         now_ts = time.time()
         proxy_footer = ""
         if has_active_proxy_membership(u_rec, now_ts):
-            proxy_list = proxies_db.get("proxies", [])
-            user_proxy = str(u_rec.get("active_proxy", "")).strip()
-            if not user_proxy and proxy_list:
-                last_idx = u_rec.get("last_proxy_idx", -1)
-                next_idx = (last_idx + 1) % len(proxy_list)
-                user_proxy = proxy_list[next_idx]
-                u_rec["last_proxy_idx"] = next_idx
+            user_proxy = get_next_sequential_proxy()
+            if user_proxy:
                 u_rec["active_proxy"] = user_proxy
+                await save_db_async("proxies", proxies_db)
+            else:
+                u_rec["active_proxy"] = ""
             if float(u_rec.get("proxy_expires_at", 0.0) or 0.0) <= now_ts and int(u_rec.get("proxy_remaining_count", 0) or 0) > 0:
                 u_rec["proxy_remaining_count"] = max(0, int(u_rec.get("proxy_remaining_count", 0)) - 1)
             await save_db_async("users", users_db)
