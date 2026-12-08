@@ -31,6 +31,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 DEFAULT_VENUS_API_KEY = "7587257111:KxJDbyeLJqhnGSTEdKhV"
 DEFAULT_VENUS_BASE_URL = "https://venusads.ir/api/V1/email/"
 MAIL_TM_BASE = "https://api.mail.tm"
+MAIL_GW_BASE = "https://api.mail.gw"
 IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
 # دیکشنری مدیریت تعداد تلاش‌های هر requestID برای ایمیل
@@ -38,6 +39,7 @@ email_retry_counts = {}
 
 # صف نگهداری ایمیل‌های پیش‌ساخته برای سرعت بالا
 mail_tm_pool = []
+mail_gw_pool = []
 
 # ==========================================
 # سرور وب جهت بیدار نگه داشتن ربات (Fix Sleep)
@@ -155,13 +157,13 @@ async def send_database_backup(bot, chat_id, caption_text, reply_markup=None):
         )
 
 # ==========================================
-# توابع مربوط به Mail.tm (بهینه‌سازی شده و آنی)
+# توابع مربوط به Mail.tm و Mail.gw (بهینه‌سازی شده و آنی)
 # ==========================================
-async def create_mail_tm_account():
+async def create_hydra_mail_account(base_url):
     client_kwargs = {"timeout": 15.0}
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            domains_res = await client.get(f"{MAIL_TM_BASE}/domains")
+            domains_res = await client.get(f"{base_url}/domains")
             if domains_res.status_code != 200:
                 return None, None
                 
@@ -174,13 +176,13 @@ async def create_mail_tm_account():
             password = "SecurePassword123!"
             address = f"{username}@{domain}"
 
-            reg_res = await client.post(f"{MAIL_TM_BASE}/accounts", json={
+            reg_res = await client.post(f"{base_url}/accounts", json={
                 "address": address,
                 "password": password
             })
             
             if reg_res.status_code in [200, 201]:
-                token_res = await client.post(f"{MAIL_TM_BASE}/token", json={
+                token_res = await client.post(f"{base_url}/token", json={
                     "address": address,
                     "password": password
                 })
@@ -189,10 +191,16 @@ async def create_mail_tm_account():
                     if token:
                         return address, token
     except Exception as e:
-        print(f"Exception in create_mail_tm_account: {e}")
+        print(f"Exception in create_hydra_mail_account ({base_url}): {e}")
     return None, None
 
-# پس‌زمینه برای ساخت ایمیل‌های آماده در صف
+async def create_mail_tm_account():
+    return await create_hydra_mail_account(MAIL_TM_BASE)
+
+async def create_mail_gw_account():
+    return await create_hydra_mail_account(MAIL_GW_BASE)
+
+# پس‌زمینه برای ساخت ایمیل‌های آماده در صف (Mail.tm)
 async def prefetch_mail_tm_pool():
     global mail_tm_pool
     while True:
@@ -205,16 +213,32 @@ async def prefetch_mail_tm_pool():
             else:
                 await asyncio.sleep(20)
         except Exception as e:
-            print(f"Error in prefetch pool: {e}")
+            print(f"Error in prefetch mail.tm pool: {e}")
             await asyncio.sleep(10)
 
-async def check_mail_tm_code(token):
+# پس‌زمینه برای ساخت ایمیل‌های آماده در صف (Mail.gw)
+async def prefetch_mail_gw_pool():
+    global mail_gw_pool
+    while True:
+        try:
+            if len(mail_gw_pool) < 5:  # همیشه تا ۵ ایمیل آماده در صف نگه دار
+                addr, token = await create_mail_gw_account()
+                if addr and token:
+                    mail_gw_pool.append({"address": addr, "token": token})
+                await asyncio.sleep(3)
+            else:
+                await asyncio.sleep(20)
+        except Exception as e:
+            print(f"Error in prefetch mail.gw pool: {e}")
+            await asyncio.sleep(10)
+
+async def check_hydra_mail_code(token, base_url):
     client_kwargs = {"timeout": 15.0}
 
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
             headers = {"Authorization": f"Bearer {token}"}
-            messages_res = await client.get(f"{MAIL_TM_BASE}/messages", headers=headers)
+            messages_res = await client.get(f"{base_url}/messages", headers=headers)
             
             if messages_res.status_code != 200:
                 return None
@@ -223,7 +247,7 @@ async def check_mail_tm_code(token):
             
             if messages:
                 msg_id = messages[0]["id"]
-                msg_res = await client.get(f"{MAIL_TM_BASE}/messages/{msg_id}", headers=headers)
+                msg_res = await client.get(f"{base_url}/messages/{msg_id}", headers=headers)
                 if msg_res.status_code == 200:
                     msg_data = msg_res.json()
                     content = msg_data.get("text", "") or msg_data.get("intro", "")
@@ -232,8 +256,14 @@ async def check_mail_tm_code(token):
                     if codes:
                         return codes[-1]
     except Exception as e:
-        print(f"Exception in check_mail_tm_code: {e}")
+        print(f"Exception in check_hydra_mail_code ({base_url}): {e}")
     return None
+
+async def check_mail_tm_code(token):
+    return await check_hydra_mail_code(token, MAIL_TM_BASE)
+
+async def check_mail_gw_code(token):
+    return await check_hydra_mail_code(token, MAIL_GW_BASE)
 
 # ==========================================
 # توابع کمکی زمان و مصرف روزانه
@@ -341,9 +371,10 @@ def get_email_admin_keyboard(current_server="1"):
     s1 = "✅ سرور 1 ونوس (فعال)" if str(current_server) == "1" else "1️⃣ سرور 1 ونوس"
     s2 = "✅ سرور 2 ونوس (فعال)" if str(current_server) == "2" else "2️⃣ سرور 2 ونوس"
     s3 = "✅ سایت Mail.tm (فعال)" if str(current_server) == "mail_tm" else "🌐 سایت Mail.tm"
+    s4 = "✅ سایت Mail.gw (فعال)" if str(current_server) == "mail_gw" else "🌍 سایت Mail.gw"
     return ReplyKeyboardMarkup([
         [s1, s2],
-        [s3],
+        [s3, s4],
         ["🔙 بازگشت به تنظیمات"]
     ], resize_keyboard=True)
 
@@ -520,6 +551,27 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await update.message.reply_text("❌ خطا در دریافت ایمیل از Mail.tm. لطفاً دوباره تلاش کنید.")
                 return
 
+            if email_server == "mail_gw":
+                email_addr, mail_token = None, None
+                if mail_gw_pool:
+                    item = mail_gw_pool.pop(0)
+                    email_addr, mail_token = item["address"], item["token"]
+                else:
+                    email_addr, mail_token = await create_mail_gw_account()
+
+                if email_addr and mail_token:
+                    req_key = f"mailgw_{int(time.time())}_{random.randint(1000, 9999)}"
+                    mail_tokens_db[req_key] = mail_token
+                    await save_db_async("mail_tokens", mail_tokens_db)
+
+                    await log_action(user_id, "email")
+                    msg = f"`{email_addr}`"
+                    markup = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 دریافت کد", callback_data=f"get_code_mgw_{req_key}")]])
+                    await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=markup)
+                else:
+                    await update.message.reply_text("❌ خطا در دریافت ایمیل از Mail.gw. لطفاً دوباره تلاش کنید.")
+                return
+
             api_key = config_db.get("email_token", DEFAULT_VENUS_API_KEY)
             base_url = config_db.get("email_api_url", DEFAULT_VENUS_BASE_URL)
             if not base_url.endswith("/"): base_url += "/"
@@ -651,6 +703,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         curr_server = config_db.get("email_server", "mail_tm")
         if curr_server == "mail_tm":
             server_display = "سایت Mail.tm"
+        elif curr_server == "mail_gw":
+            server_display = "سایت Mail.gw"
         else:
             server_display = f"سرور {curr_server} ونوس"
 
@@ -663,10 +717,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    if text in ["1️⃣ سرور 1 ونوس", "2️⃣ سرور 2 ونوس", "🌐 سایت Mail.tm", "✅ سرور 1 ونوس (فعال)", "✅ سرور 2 ونوس (فعال)", "✅ سایت Mail.tm (فعال)"]:
+    if text in [
+        "1️⃣ سرور 1 ونوس", "2️⃣ سرور 2 ونوس", "🌐 سایت Mail.tm", "🌍 سایت Mail.gw",
+        "✅ سرور 1 ونوس (فعال)", "✅ سرور 2 ونوس (فعال)", "✅ سایت Mail.tm (فعال)", "✅ سایت Mail.gw (فعال)"
+    ]:
         if "Mail.tm" in text:
             selected_server = "mail_tm"
             server_title = "سایت Mail.tm"
+        elif "Mail.gw" in text:
+            selected_server = "mail_gw"
+            server_title = "سایت Mail.gw"
         elif "سرور 2" in text or "سرور 2 ونوس" in text:
             selected_server = "2"
             server_title = "سرور 2 ونوس"
@@ -1128,6 +1188,27 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("❌ هنوز کدی دریافت نشده است. لطفاً چند لحظه بعد مجدداً تلاش کنید.", show_alert=True)
         return
 
+    if action.startswith("get_code_mgw_"):
+        req_key = action.replace("get_code_mgw_", "")
+        mail_token = mail_tokens_db.get(req_key)
+
+        if not mail_token:
+            await query.answer("❌ نشست این ایمیل منقضی شده است.", show_alert=True)
+            return
+
+        code = await check_mail_gw_code(mail_token)
+        if code:
+            await context.bot.send_message(
+                chat_id=query.message.chat_id,
+                text=f"Code : `{code}`",
+                reply_to_message_id=query.message.message_id,
+                parse_mode="Markdown"
+            )
+            await query.answer("✅ کد دریافت شد.")
+        else:
+            await query.answer("❌ هنوز کدی دریافت نشده است. لطفاً چند لحظه بعد مجدداً تلاش کنید.", show_alert=True)
+        return
+
     if action.startswith("get_code_api_"):
         req_id = action.replace("get_code_api_", "")
         
@@ -1229,6 +1310,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def post_init(application: Application):
     # راه‌اندازی پس‌زمینه برای ساخت ایمیل‌های آماده
     asyncio.create_task(prefetch_mail_tm_pool())
+    asyncio.create_task(prefetch_mail_gw_pool())
 
     async def hourly_iran_backup():
         while True:
