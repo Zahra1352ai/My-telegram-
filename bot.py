@@ -31,8 +31,6 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 DEFAULT_VENUS_API_KEY = "7587257111:KxJDbyeLJqhnGSTEdKhV"
 DEFAULT_VENUS_BASE_URL = "https://venusads.ir/api/V1/email/"
 MAIL_TM_BASE = "https://api.mail.tm"
-CATCHMAIL_BASE = "https://api.catchmail.io"
-CATCHMAIL_DEFAULT_DOMAIN = "catchmail.io"
 IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
 # دیکشنری مدیریت تعداد تلاش‌های هر requestID برای ایمیل
@@ -40,7 +38,6 @@ email_retry_counts = {}
 
 # صف نگهداری ایمیل‌های پیش‌ساخته برای سرعت بالا
 mail_tm_pool = []
-catchmail_pool = []
 
 # ==========================================
 # سرور وب جهت بیدار نگه داشتن ربات (Fix Sleep)
@@ -158,54 +155,8 @@ async def send_database_backup(bot, chat_id, caption_text, reply_markup=None):
         )
 
 # ==========================================
-# توابع مربوط به Mail.tm (بهینه‌سازی شده و آنی)
+# توابع مربوط به Mail.tm (بهینه‌سازی شده و کامل)
 # ==========================================
-async def create_mail_tm_account():
-    client_kwargs = {"timeout": 15.0}
-    try:
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            domains_res = await client.get(f"{MAIL_TM_BASE}/domains")
-            if domains_res.status_code != 200:
-                return None, None
-                
-            domains = domains_res.json().get("hydra:member", [])
-            if not domains:
-                return None, None
-            domain = domains[0]["domain"]
-
-            username = f"user_{int(time.time())}_{random.randint(1000, 9999)}"
-            password = "SecurePassword123!"
-            address = f"{username}@{domain}"
-
-            reg_res = await client.post(f"{MAIL_TM_BASE}/accounts", json={
-                "address": address,
-                "password": password
-            })
-            
-            if reg_res.status_code in [200, 201]:
-                token_res = await client.post(f"{MAIL_TM_BASE}/token", json={
-                    "address": address,
-                    "password": password
-                })
-                if token_res.status_code in [200, 201]:
-                    token = token_res.json().get("token")
-                    if token:
-                        return address, token
-    except Exception as e:
-        print(f"Exception in create_mail_tm_account: {e}")
-    return None, None
-
-# ==========================================
-# توابع مربوط به Catchmail (مطابق مستندات رسمی API)
-# ==========================================
-catchmail_last_request_ts = 0.0
-catchmail_lock = asyncio.Lock()
-
-def generate_catchmail_address(domain="catchmail.io"):
-    clean_domain = domain.strip().lstrip("@")
-    username = f"tg{int(time.time())}{random.randint(1000, 9999)}"
-    return f"{username}@{clean_domain}"
-
 def extract_otp_from_text(raw_text):
     if not raw_text:
         return None
@@ -216,107 +167,50 @@ def extract_otp_from_text(raw_text):
         return codes[-1]
     return None
 
-def get_catchmail_headers():
-    headers = {"Accept": "application/json"}
-    api_key = (config_db.get("catchmail_api_key") or os.environ.get("CATCHMAIL_API_KEY") or "").strip()
-    if api_key:
-        headers["X-API-Key"] = api_key
-    return headers
-
-async def catchmail_get(client, url, params):
-    global catchmail_last_request_ts
-    headers = get_catchmail_headers()
-    has_api_key = "X-API-Key" in headers
-
-    async with catchmail_lock:
-        if not has_api_key:
-            elapsed = time.monotonic() - catchmail_last_request_ts
-            if catchmail_last_request_ts > 0 and elapsed < 20.5:
-                await asyncio.sleep(20.5 - elapsed)
-
-        res = await client.get(url, params=params, headers=headers)
-        catchmail_last_request_ts = time.monotonic()
-
-        if res.status_code == 429:
-            retry_after = res.headers.get("Retry-After")
-            try:
-                wait_sec = float(retry_after) if retry_after else 20.5
-            except ValueError:
-                wait_sec = 20.5
-            await asyncio.sleep(min(max(wait_sec, 1.0), 30.0))
-            res = await client.get(url, params=params, headers=headers)
-            catchmail_last_request_ts = time.monotonic()
-
-        return res
-
-async def check_catchmail_code(email_address):
-    if not email_address:
-        return {"status": "error", "error": "آدرس ایمیل نامعتبر است."}
-
-    client_kwargs = {"timeout": 25.0}
+async def create_mail_tm_account():
+    client_kwargs = {"timeout": 20.0}
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            mailbox_res = await catchmail_get(
-                client,
-                f"{CATCHMAIL_BASE}/api/v1/mailbox",
-                {"address": email_address}
+            domains_res = await client.get(f"{MAIL_TM_BASE}/domains", headers={"Accept": "application/json"})
+            if domains_res.status_code != 200:
+                logging.error(f"Mail.tm /domains error: HTTP {domains_res.status_code} - {domains_res.text[:200]}")
+                return None, None
+
+            domains_json = domains_res.json()
+            domains = domains_json.get("hydra:member", []) if isinstance(domains_json, dict) else (domains_json if isinstance(domains_json, list) else [])
+            active_domains = [d["domain"] for d in domains if isinstance(d, dict) and d.get("domain") and d.get("isActive", True)]
+            if not active_domains:
+                logging.error("Mail.tm: No active domains found.")
+                return None, None
+
+            domain = random.choice(active_domains)
+            username = f"user_{int(time.time())}_{random.randint(1000, 9999)}"
+            password = f"Pass_{random.randint(100000, 999999)}!aA"
+            address = f"{username}@{domain}"
+
+            reg_res = await client.post(
+                f"{MAIL_TM_BASE}/accounts",
+                json={"address": address, "password": password},
+                headers={"Accept": "application/json", "Content-Type": "application/json"}
             )
-            if mailbox_res.status_code == 429:
-                retry_after = mailbox_res.headers.get("Retry-After", "20")
-                return {"status": "rate_limit", "retry_after": retry_after}
 
-            if mailbox_res.status_code != 200:
-                logging.error(f"Catchmail mailbox error ({email_address}): HTTP {mailbox_res.status_code} - {mailbox_res.text[:200]}")
-                return {"status": "error", "error": f"HTTP {mailbox_res.status_code}"}
-
-            mailbox_data = mailbox_res.json()
-            messages = mailbox_data.get("messages", [])
-            if not messages:
-                return {"status": "empty"}
-
-            for msg in messages[:3]:
-                msg_id = msg.get("id")
-                if not msg_id:
-                    continue
-
-                # ابتدا موضوع پیام در لیست بررسی می‌شود تا در صورت وجود کد، درخواست اضافه ارسال نشود
-                subject_code = extract_otp_from_text(msg.get("subject") or "")
-                if subject_code:
-                    return {"status": "ok", "code": subject_code}
-
-                msg_res = await catchmail_get(
-                    client,
-                    f"{CATCHMAIL_BASE}/api/v1/message/{msg_id}",
-                    {"mailbox": email_address}
+            if reg_res.status_code in [200, 201]:
+                token_res = await client.post(
+                    f"{MAIL_TM_BASE}/token",
+                    json={"address": address, "password": password},
+                    headers={"Accept": "application/json", "Content-Type": "application/json"}
                 )
-                if msg_res.status_code == 429:
-                    retry_after = msg_res.headers.get("Retry-After", "20")
-                    return {"status": "rate_limit", "retry_after": retry_after}
-
-                if msg_res.status_code == 200:
-                    msg_data = msg_res.json()
-                    body = msg_data.get("body")
-                    body_text = ""
-                    body_html = ""
-                    if isinstance(body, dict):
-                        body_text = body.get("text") or ""
-                        body_html = body.get("html") or ""
-                    elif isinstance(body, str):
-                        body_text = body
-
-                    combined = " ".join([
-                        str(msg_data.get("subject") or ""),
-                        str(body_html),
-                        str(body_text),
-                    ])
-                    code = extract_otp_from_text(combined)
-                    if code:
-                        return {"status": "ok", "code": code}
-
-            return {"status": "empty"}
+                if token_res.status_code in [200, 201]:
+                    token = token_res.json().get("token")
+                    if token:
+                        return address, token
+                else:
+                    logging.error(f"Mail.tm /token error: HTTP {token_res.status_code} - {token_res.text[:200]}")
+            else:
+                logging.error(f"Mail.tm /accounts error: HTTP {reg_res.status_code} - {reg_res.text[:200]}")
     except Exception as e:
-        logging.error(f"Exception in check_catchmail_code ({email_address}): {e}")
-        return {"status": "error", "error": str(e)}
+        logging.error(f"Exception in create_mail_tm_account: {e}")
+    return None, None
 
 # پس‌زمینه برای ساخت ایمیل‌های آماده در صف (Mail.tm)
 async def prefetch_mail_tm_pool():
@@ -331,51 +225,68 @@ async def prefetch_mail_tm_pool():
             else:
                 await asyncio.sleep(20)
         except Exception as e:
-            print(f"Error in prefetch pool: {e}")
-            await asyncio.sleep(10)
-
-# پس‌زمینه برای آماده‌سازی آدرس‌های Catchmail در صف
-async def prefetch_catchmail_pool():
-    global catchmail_pool
-    while True:
-        try:
-            if len(catchmail_pool) < 5:
-                domain = config_db.get("catchmail_domain", CATCHMAIL_DEFAULT_DOMAIN)
-                addr = generate_catchmail_address(domain)
-                if addr and addr not in catchmail_pool:
-                    catchmail_pool.append(addr)
-                await asyncio.sleep(2)
-            else:
-                await asyncio.sleep(20)
-        except Exception as e:
-            print(f"Error in prefetch catchmail pool: {e}")
+            logging.error(f"Error in prefetch pool: {e}")
             await asyncio.sleep(10)
 
 async def check_mail_tm_code(token):
-    client_kwargs = {"timeout": 15.0}
+    if not token:
+        return None
+    client_kwargs = {"timeout": 20.0}
 
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            headers = {"Authorization": f"Bearer {token}"}
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json"
+            }
             messages_res = await client.get(f"{MAIL_TM_BASE}/messages", headers=headers)
-            
+
             if messages_res.status_code != 200:
+                logging.error(f"Mail.tm /messages error: HTTP {messages_res.status_code} - {messages_res.text[:200]}")
                 return None
-                
-            messages = messages_res.json().get("hydra:member", [])
-            
-            if messages:
-                msg_id = messages[0]["id"]
+
+            msgs_json = messages_res.json()
+            messages = msgs_json.get("hydra:member", []) if isinstance(msgs_json, dict) else (msgs_json if isinstance(msgs_json, list) else [])
+
+            for msg in messages[:5]:
+                if not isinstance(msg, dict):
+                    continue
+
+                # بررسی سریع subject و intro قبل از دریافت جزئیات پیام
+                quick_text = " ".join([
+                    str(msg.get("subject") or ""),
+                    str(msg.get("intro") or ""),
+                ])
+                quick_code = extract_otp_from_text(quick_text)
+                if quick_code:
+                    return quick_code
+
+                msg_id = msg.get("id")
+                if not msg_id:
+                    continue
+
                 msg_res = await client.get(f"{MAIL_TM_BASE}/messages/{msg_id}", headers=headers)
                 if msg_res.status_code == 200:
                     msg_data = msg_res.json()
-                    content = msg_data.get("text", "") or msg_data.get("intro", "")
-                    
-                    codes = re.findall(r'\b\d{5,6}\b', content)
-                    if codes:
-                        return codes[-1]
+                    html_part = msg_data.get("html")
+                    if isinstance(html_part, list):
+                        html_str = " ".join(str(x) for x in html_part)
+                    else:
+                        html_str = str(html_part or "")
+
+                    content = " ".join([
+                        str(msg_data.get("subject") or ""),
+                        str(msg_data.get("intro") or ""),
+                        str(msg_data.get("text") or ""),
+                        html_str,
+                    ])
+                    code = extract_otp_from_text(content)
+                    if code:
+                        return code
+                else:
+                    logging.error(f"Mail.tm /messages/{msg_id} error: HTTP {msg_res.status_code}")
     except Exception as e:
-        print(f"Exception in check_mail_tm_code: {e}")
+        logging.error(f"Exception in check_mail_tm_code: {e}")
     return None
 
 # ==========================================
@@ -484,11 +395,9 @@ def get_email_admin_keyboard(current_server="1"):
     s1 = "✅ سرور 1 ونوس (فعال)" if str(current_server) == "1" else "1️⃣ سرور 1 ونوس"
     s2 = "✅ سرور 2 ونوس (فعال)" if str(current_server) == "2" else "2️⃣ سرور 2 ونوس"
     s3 = "✅ سایت Mail.tm (فعال)" if str(current_server) == "mail_tm" else "🌐 سایت Mail.tm"
-    s4 = "✅ سایت Catchmail (فعال)" if str(current_server) == "catchmail" else "📩 سایت Catchmail"
     return ReplyKeyboardMarkup([
         [s1, s2],
-        [s3, s4],
-        ["🔑 کلید API Catchmail", "🌐 دامنه Catchmail"],
+        [s3],
         ["🔙 بازگشت به تنظیمات"]
     ], resize_keyboard=True)
 
@@ -643,6 +552,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         if text == "📩 دریافت ایمیل":
             email_server = config_db.get("email_server", "mail_tm")
+            if email_server not in ["1", "2", "mail_tm"]:
+                email_server = "mail_tm"
             
             if email_server == "mail_tm":
                 email_addr, mail_token = None, None
@@ -663,27 +574,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=markup)
                 else:
                     await update.message.reply_text("❌ خطا در دریافت ایمیل از Mail.tm. لطفاً دوباره تلاش کنید.")
-                return
-
-            if email_server == "catchmail":
-                domain = config_db.get("catchmail_domain", CATCHMAIL_DEFAULT_DOMAIN)
-                email_addr = None
-                if catchmail_pool:
-                    email_addr = catchmail_pool.pop(0)
-                else:
-                    email_addr = generate_catchmail_address(domain)
-
-                if email_addr:
-                    req_key = f"cm_{int(time.time())}_{random.randint(1000, 9999)}"
-                    mail_tokens_db[req_key] = email_addr
-                    await save_db_async("mail_tokens", mail_tokens_db)
-
-                    await log_action(user_id, "email")
-                    msg = f"`{email_addr}`"
-                    markup = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 دریافت کد", callback_data=f"get_code_cm_{req_key}")]])
-                    await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=markup)
-                else:
-                    await update.message.reply_text("❌ خطا در ساخت ایمیل Catchmail. لطفاً دوباره تلاش کنید.")
                 return
 
             api_key = config_db.get("email_token", DEFAULT_VENUS_API_KEY)
@@ -815,10 +705,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if text == "📧 ایمیل":
         curr_server = config_db.get("email_server", "mail_tm")
+        if curr_server not in ["1", "2", "mail_tm"]:
+            curr_server = "mail_tm"
+            config_db["email_server"] = curr_server
+            await save_db_async("config", config_db)
+
         if curr_server == "mail_tm":
             server_display = "سایت Mail.tm"
-        elif curr_server == "catchmail":
-            server_display = "سایت Catchmail"
         else:
             server_display = f"سرور {curr_server} ونوس"
 
@@ -831,54 +724,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    if text == "🔑 کلید API Catchmail":
-        admin_states[user_id] = "WAITING_CATCHMAIL_API_KEY"
-        await update.message.reply_text(
-            "🔑 لطفاً کلید عمومی API سایت Catchmail را ارسال کنید (جهت ارسال در هدر `X-API-Key` و حذف محدودیت ۲۰ ثانیه، یا برای حالت رایگان بدون کلید عدد `0` را بفرستید):",
-            parse_mode="Markdown",
-            reply_markup=get_cancel_keyboard()
-        )
-        return
-
-    if state == "WAITING_CATCHMAIL_API_KEY":
-        val = text.strip()
-        config_db["catchmail_api_key"] = "" if val == "0" else val
-        await save_db_async("config", config_db)
-        msg_txt = "✅ حالت رایگان بدون API Key فعال شد." if val == "0" else "✅ کلید API سایت Catchmail با موفقیت ثبت شد."
-        await update.message.reply_text(msg_txt, reply_markup=get_email_admin_keyboard(config_db.get("email_server", "mail_tm")))
-        admin_states.pop(user_id, None)
-        return
-
-    if text == "🌐 دامنه Catchmail":
-        admin_states[user_id] = "WAITING_CATCHMAIL_DOMAIN"
-        curr_dom = config_db.get("catchmail_domain", CATCHMAIL_DEFAULT_DOMAIN)
-        await update.message.reply_text(
-            f"🌐 دامنه فعلی Catchmail: `{curr_dom}`\n\nلطفاً دامنه جدید (مثلاً `catchmail.io` یا دامنه اختصاصی متصل به `smtp.catchmail.io`) را ارسال کنید:",
-            parse_mode="Markdown",
-            reply_markup=get_cancel_keyboard()
-        )
-        return
-
-    if state == "WAITING_CATCHMAIL_DOMAIN":
-        new_dom = text.strip().lstrip("@")
-        if new_dom:
-            config_db["catchmail_domain"] = new_dom
-            catchmail_pool.clear()
-            await save_db_async("config", config_db)
-            await update.message.reply_text(f"✅ دامنه Catchmail به `{new_dom}` تغییر یافت.", parse_mode="Markdown", reply_markup=get_email_admin_keyboard(config_db.get("email_server", "mail_tm")))
-        admin_states.pop(user_id, None)
-        return
-
     if text in [
-        "1️⃣ سرور 1 ونوس", "2️⃣ سرور 2 ونوس", "🌐 سایت Mail.tm", "📩 سایت Catchmail",
-        "✅ سرور 1 ونوس (فعال)", "✅ سرور 2 ونوس (فعال)", "✅ سایت Mail.tm (فعال)", "✅ سایت Catchmail (فعال)"
+        "1️⃣ سرور 1 ونوس", "2️⃣ سرور 2 ونوس", "🌐 سایت Mail.tm",
+        "✅ سرور 1 ونوس (فعال)", "✅ سرور 2 ونوس (فعال)", "✅ سایت Mail.tm (فعال)"
     ]:
         if "Mail.tm" in text:
             selected_server = "mail_tm"
             server_title = "سایت Mail.tm"
-        elif "Catchmail" in text:
-            selected_server = "catchmail"
-            server_title = "سایت Catchmail"
         elif "سرور 2" in text or "سرور 2 ونوس" in text:
             selected_server = "2"
             server_title = "سرور 2 ونوس"
@@ -1340,48 +1192,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("❌ هنوز کدی دریافت نشده است. لطفاً چند لحظه بعد مجدداً تلاش کنید.", show_alert=True)
         return
 
-    if action.startswith("get_code_cm_"):
-        req_key = action.replace("get_code_cm_", "")
-        email_addr = mail_tokens_db.get(req_key)
-
-        if not email_addr:
-            await query.answer("❌ نشست این ایمیل منقضی شده است.", show_alert=True)
-            return
-
-        await query.answer("⏳ در حال بررسی صندوق ایمیل Catchmail...")
-        result = await check_catchmail_code(email_addr)
-        status = result.get("status")
-
-        if status == "ok" and result.get("code"):
-            await context.bot.send_message(
-                chat_id=query.message.chat_id,
-                text=f"Code : `{result['code']}`",
-                reply_to_message_id=query.message.message_id,
-                parse_mode="Markdown"
-            )
-        elif status == "rate_limit":
-            wait_sec = result.get("retry_after", "20")
-            await context.bot.send_message(
-                chat_id=query.message.chat_id,
-                text=f"⏳ محدودیت درخواست Catchmail (هر ۲۰ ثانیه ۱ درخواست). لطفاً `{wait_sec}` ثانیه صبر کرده و دوباره دکمه دریافت کد را بزنید.",
-                reply_to_message_id=query.message.message_id,
-                parse_mode="Markdown"
-            )
-        elif status == "error":
-            await context.bot.send_message(
-                chat_id=query.message.chat_id,
-                text=f"⚠️ خطا در ارتباط با سرور Catchmail: `{result.get('error', 'نامشخص')}`",
-                reply_to_message_id=query.message.message_id,
-                parse_mode="Markdown"
-            )
-        else:
-            await context.bot.send_message(
-                chat_id=query.message.chat_id,
-                text="❌ هنوز کدی دریافت نشده است. لطفاً ۲۰ ثانیه صبر کرده و دوباره دکمه دریافت کد را بزنید.",
-                reply_to_message_id=query.message.message_id
-            )
-        return
-
     if action.startswith("get_code_api_"):
         req_id = action.replace("get_code_api_", "")
         
@@ -1483,7 +1293,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def post_init(application: Application):
     # راه‌اندازی پس‌زمینه برای ساخت ایمیل‌های آماده
     asyncio.create_task(prefetch_mail_tm_pool())
-    asyncio.create_task(prefetch_catchmail_pool())
 
     async def hourly_iran_backup():
         while True:
