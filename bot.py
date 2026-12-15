@@ -155,27 +155,40 @@ async def send_database_backup(bot, chat_id, caption_text, reply_markup=None):
         )
 
 # ==========================================
-# توابع مربوط به Mail.tm (هماهنگ با docs.jsonld و API رسمی)
+# توابع مربوط به Mail.tm (با پشتیبانی از میرور رسمی و گزارش دقیق خطا)
 # ==========================================
+MAIL_TM_ENDPOINTS = [
+    "https://api.mail.tm",
+    "https://api.mail.gw",
+]
+
+MAIL_TM_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+}
+
 def extract_otp_from_text(raw_text):
     if not raw_text:
         return None
     clean_text = re.sub(r'<[^>]+>', ' ', str(raw_text))
     clean_text = re.sub(r'\s+', ' ', clean_text)
-    codes = re.findall(r'\d{5,6}', clean_text)
+    codes = re.findall(r'\b\d{5,6}\b', clean_text)
     if codes:
         return codes[-1]
     return None
 
-async def get_mail_tm_domains(client):
+async def get_mail_tm_domains(client, base_url):
     try:
         domains_res = await client.get(
-            f"{MAIL_TM_BASE}/domains",
-            headers={"Accept": "application/ld+json, application/json"}
+            f"{base_url}/domains",
+            headers={
+                "User-Agent": MAIL_TM_HEADERS["User-Agent"],
+                "Accept": "application/ld+json, application/json",
+            }
         )
         if domains_res.status_code != 200:
-            logging.error(f"Mail.tm /domains error: HTTP {domains_res.status_code} - {domains_res.text[:200]}")
-            return []
+            return [], f"HTTP {domains_res.status_code} ({domains_res.text[:80]})"
 
         domains_json = domains_res.json()
         if isinstance(domains_json, dict):
@@ -185,7 +198,6 @@ async def get_mail_tm_domains(client):
         else:
             domains = []
 
-        # مطابق docs.jsonld فیلدهای Domain شامل domain و isActive و isPrivate هستند
         public_active = [
             d["domain"] for d in domains
             if isinstance(d, dict)
@@ -194,64 +206,68 @@ async def get_mail_tm_domains(client):
             and not d.get("isPrivate", False)
         ]
         if public_active:
-            return public_active
+            return public_active, None
 
-        return [
+        fallback_active = [
             d["domain"] for d in domains
             if isinstance(d, dict) and d.get("domain") and d.get("isActive", True)
         ]
+        if fallback_active:
+            return fallback_active, None
+
+        return [], "هیچ دامنه فعالی برگردانده نشد"
     except Exception as e:
-        logging.error(f"Exception in get_mail_tm_domains: {e}")
-        return []
+        return [], f"{type(e).__name__}: {str(e)[:80]}"
 
 async def create_mail_tm_account():
+    last_error = "نامشخص"
     try:
         async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            active_domains = await get_mail_tm_domains(client)
-            if not active_domains:
-                logging.error("Mail.tm: No active domains found.")
-                return None, None
+            for base_url in MAIL_TM_ENDPOINTS:
+                active_domains, dom_err = await get_mail_tm_domains(client, base_url)
+                if not active_domains:
+                    last_error = f"{base_url}/domains -> {dom_err}"
+                    logging.error(f"Mail.tm domains failed: {last_error}")
+                    continue
 
-            headers = {
-                "Accept": "application/json",
-                "Content-Type": "application/json"
-            }
+                for attempt in range(3):
+                    domain = random.choice(active_domains)
+                    rand_part = "".join(random.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=10))
+                    username = f"u{int(time.time()) % 100000}{rand_part}"
+                    password = f"P{random.randint(100000, 999999)}aA!"
+                    address = f"{username}@{domain}"
 
-            # تلاش تا ۳ بار در صورت تکراری بودن نام کاربری یا محدودیت نرخ درخواست (429)
-            for attempt in range(3):
-                domain = random.choice(active_domains)
-                rand_part = "".join(random.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=10))
-                username = f"u{int(time.time()) % 100000}{rand_part}"
-                password = f"P{random.randint(100000, 999999)}aA!"
-                address = f"{username}@{domain}"
-
-                reg_res = await client.post(
-                    f"{MAIL_TM_BASE}/accounts",
-                    json={"address": address, "password": password},
-                    headers=headers
-                )
-
-                if reg_res.status_code in [200, 201]:
-                    token_res = await client.post(
-                        f"{MAIL_TM_BASE}/token",
+                    reg_res = await client.post(
+                        f"{base_url}/accounts",
                         json={"address": address, "password": password},
-                        headers=headers
+                        headers=MAIL_TM_HEADERS
                     )
-                    if token_res.status_code in [200, 201]:
-                        token = token_res.json().get("token")
-                        if token:
-                            return address, token
+
+                    if reg_res.status_code in [200, 201]:
+                        token_res = await client.post(
+                            f"{base_url}/token",
+                            json={"address": address, "password": password},
+                            headers=MAIL_TM_HEADERS
+                        )
+                        if token_res.status_code in [200, 201]:
+                            token = token_res.json().get("token")
+                            if token:
+                                return address, f"{base_url}||{token}", None
+                        else:
+                            last_error = f"{base_url}/token -> HTTP {token_res.status_code}: {token_res.text[:80]}"
+                            logging.error(last_error)
+                    elif reg_res.status_code == 429:
+                        last_error = f"{base_url}/accounts -> HTTP 429 (محدودیت نرخ درخواست روی IP سرور)"
+                        logging.warning(last_error)
+                        await asyncio.sleep(2)
                     else:
-                        logging.error(f"Mail.tm /token error: HTTP {token_res.status_code} - {token_res.text[:200]}")
-                elif reg_res.status_code == 429:
-                    logging.warning("Mail.tm rate limit (429) on /accounts, waiting 2s...")
-                    await asyncio.sleep(2)
-                else:
-                    logging.error(f"Mail.tm /accounts error: HTTP {reg_res.status_code} - {reg_res.text[:200]}")
-                    await asyncio.sleep(1)
+                        last_error = f"{base_url}/accounts -> HTTP {reg_res.status_code}: {reg_res.text[:80]}"
+                        logging.error(last_error)
+                        await asyncio.sleep(1)
     except Exception as e:
-        logging.error(f"Exception in create_mail_tm_account: {e}")
-    return None, None
+        last_error = f"{type(e).__name__}: {str(e)[:100]}"
+        logging.error(f"Exception in create_mail_tm_account: {last_error}")
+    return None, None, last_error
 
 # پس‌زمینه برای ساخت ایمیل‌های آماده در صف (Mail.tm)
 async def prefetch_mail_tm_pool():
@@ -259,39 +275,45 @@ async def prefetch_mail_tm_pool():
     while True:
         try:
             if len(mail_tm_pool) < 5:
-                addr, token = await create_mail_tm_account()
-                if addr and token:
-                    mail_tm_pool.append({"address": addr, "token": token})
-                await asyncio.sleep(3)
+                addr, token_pack, _ = await create_mail_tm_account()
+                if addr and token_pack:
+                    mail_tm_pool.append({"address": addr, "token": token_pack})
+                await asyncio.sleep(4)
             else:
-                await asyncio.sleep(20)
+                await asyncio.sleep(25)
         except Exception as e:
             logging.error(f"Error in prefetch pool: {e}")
-            await asyncio.sleep(10)
+            await asyncio.sleep(15)
 
-async def check_mail_tm_code(token):
-    if not token:
+async def check_mail_tm_code(token_pack):
+    if not token_pack:
         return {"status": "expired", "code": None}
+
+    if "||" in str(token_pack):
+        base_url, token = str(token_pack).split("||", 1)
+    else:
+        base_url, token = MAIL_TM_BASE, str(token_pack)
 
     try:
         async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
             headers = {
+                "User-Agent": MAIL_TM_HEADERS["User-Agent"],
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/ld+json, application/json"
             }
-            messages_res = await client.get(f"{MAIL_TM_BASE}/messages", headers=headers)
+            messages_res = await client.get(f"{base_url}/messages", headers=headers)
 
             if messages_res.status_code == 401:
-                logging.error("Mail.tm /messages error: HTTP 401 Unauthorized (token expired/invalid)")
+                logging.error(f"{base_url} /messages error: HTTP 401 Unauthorized")
                 return {"status": "unauthorized", "code": None}
 
             if messages_res.status_code == 429:
-                logging.warning("Mail.tm /messages rate limit (429)")
+                logging.warning(f"{base_url} /messages rate limit (429)")
                 return {"status": "rate_limit", "code": None}
 
             if messages_res.status_code != 200:
-                logging.error(f"Mail.tm /messages error: HTTP {messages_res.status_code} - {messages_res.text[:200]}")
-                return {"status": "error", "code": None}
+                logging.error(f"{base_url} /messages error: HTTP {messages_res.status_code} - {messages_res.text[:200]}")
+                return {"status": "error", "code": None, "detail": f"HTTP {messages_res.status_code}"}
 
             msgs_json = messages_res.json()
             if isinstance(msgs_json, dict):
@@ -308,7 +330,6 @@ async def check_mail_tm_code(token):
                 if not isinstance(msg, dict):
                     continue
 
-                # 1) بررسی سریع subject و intro در لیست پیام‌ها
                 quick_text = " ".join([
                     str(msg.get("subject") or ""),
                     str(msg.get("intro") or ""),
@@ -317,13 +338,12 @@ async def check_mail_tm_code(token):
                 if quick_code:
                     return {"status": "ok", "code": quick_code}
 
-                # 2) دریافت متن کامل پیام از طریق @id (مثلاً /messages/65f...) یا id
                 msg_path = msg.get("@id")
                 if not msg_path and msg.get("id"):
                     msg_path = f"/messages/{msg['id']}"
 
                 if msg_path:
-                    msg_url = f"{MAIL_TM_BASE}{msg_path}" if str(msg_path).startswith("/") else f"{MAIL_TM_BASE}/messages/{msg_path}"
+                    msg_url = f"{base_url}{msg_path}" if str(msg_path).startswith("/") else f"{base_url}/messages/{msg_path}"
                     msg_res = await client.get(msg_url, headers=headers)
                     if msg_res.status_code == 200:
                         msg_data = msg_res.json()
@@ -343,12 +363,11 @@ async def check_mail_tm_code(token):
                         if code:
                             return {"status": "ok", "code": code}
 
-                        # 3) Fallback مطابق docs.jsonld (#Source/data): خواندن سورس خام ایمیل (/sources/{id})
                         source_url = msg_data.get("sourceUrl")
                         if not source_url and msg.get("id"):
                             source_url = f"/sources/{msg['id']}"
                         if source_url:
-                            full_src_url = f"{MAIL_TM_BASE}{source_url}" if str(source_url).startswith("/") else str(source_url)
+                            full_src_url = f"{base_url}{source_url}" if str(source_url).startswith("/") else str(source_url)
                             src_res = await client.get(full_src_url, headers=headers)
                             if src_res.status_code == 200:
                                 src_json = src_res.json()
@@ -357,12 +376,12 @@ async def check_mail_tm_code(token):
                                 if code:
                                     return {"status": "ok", "code": code}
                     else:
-                        logging.error(f"Mail.tm {msg_url} error: HTTP {msg_res.status_code}")
+                        logging.error(f"{base_url} {msg_url} error: HTTP {msg_res.status_code}")
 
             return {"status": "no_code_in_msg", "code": None}
     except Exception as e:
         logging.error(f"Exception in check_mail_tm_code: {e}")
-        return {"status": "error", "code": None}
+        return {"status": "error", "code": None, "detail": str(e)[:80]}
 
 # ==========================================
 # توابع کمکی زمان و مصرف روزانه
@@ -631,12 +650,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 email_server = "mail_tm"
             
             if email_server == "mail_tm":
-                email_addr, mail_token = None, None
+                email_addr, mail_token, err_detail = None, None, None
                 if mail_tm_pool:
                     item = mail_tm_pool.pop(0)
                     email_addr, mail_token = item["address"], item["token"]
                 else:
-                    email_addr, mail_token = await create_mail_tm_account()
+                    email_addr, mail_token, err_detail = await create_mail_tm_account()
 
                 if email_addr and mail_token:
                     req_key = f"mailtm_{int(time.time())}_{random.randint(1000, 9999)}"
@@ -648,7 +667,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     markup = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 دریافت کد", callback_data=f"get_code_mtm_{req_key}")]])
                     await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=markup)
                 else:
-                    await update.message.reply_text("❌ خطا در دریافت ایمیل از Mail.tm. لطفاً دوباره تلاش کنید.")
+                    detail_txt = f"\n\n🔍 **علت دقیق خطای سرور:** `{err_detail}`" if (user_id == ADMIN_ID and err_detail) else ""
+                    await update.message.reply_text(
+                        f"❌ خطا در دریافت ایمیل از Mail.tm. لطفاً دوباره تلاش کنید.{detail_txt}",
+                        parse_mode="Markdown"
+                    )
                 return
 
             api_key = config_db.get("email_token", DEFAULT_VENUS_API_KEY)
