@@ -155,233 +155,235 @@ async def send_database_backup(bot, chat_id, caption_text, reply_markup=None):
         )
 
 # ==========================================
-# توابع مربوط به Mail.tm (با پشتیبانی از میرور رسمی و گزارش دقیق خطا)
+# سیستم ایمیل موقت چندسرویسه پایدار (Guerrilla Mail + DropMail + 1secmail)
 # ==========================================
-MAIL_TM_ENDPOINTS = [
-    "https://api.mail.tm",
-    "https://api.mail.gw",
-]
-
-MAIL_TM_HEADERS = {
+TEMP_MAIL_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Accept": "application/json",
-    "Content-Type": "application/json",
+    "Accept": "application/json, text/plain, */*",
 }
 
 def extract_otp_from_text(raw_text):
     if not raw_text:
         return None
     clean_text = re.sub(r'<[^>]+>', ' ', str(raw_text))
+    clean_text = re.sub(r'&nbsp;|&#160;|&zwnj;', ' ', clean_text)
     clean_text = re.sub(r'\s+', ' ', clean_text)
-    codes = re.findall(r'\b\d{5,6}\b', clean_text)
+    # اولویت با کدهای ۵ تا ۸ رقمی (مثل کد تایید گوگل، مایکروسافت، دیسکورد و غیره)
+    codes = re.findall(r'(?<!\d)\d{5,8}(?!\d)', clean_text)
     if codes:
         return codes[-1]
+    codes_4 = re.findall(r'(?<!\d)\d{4}(?!\d)', clean_text)
+    if codes_4:
+        return codes_4[-1]
     return None
 
-async def get_mail_tm_domains(client, base_url):
-    try:
-        domains_res = await client.get(
-            f"{base_url}/domains",
-            headers={
-                "User-Agent": MAIL_TM_HEADERS["User-Agent"],
-                "Accept": "application/ld+json, application/json",
-            }
-        )
-        if domains_res.status_code != 200:
-            return [], f"HTTP {domains_res.status_code} ({domains_res.text[:80]})"
+async def _create_guerrilla_inbox(client):
+    res = await client.get(
+        "https://api.guerrillamail.com/ajax.php",
+        params={"f": "get_email_address", "lang": "en"},
+        headers=TEMP_MAIL_HEADERS
+    )
+    if res.status_code != 200:
+        raise RuntimeError(f"Guerrilla HTTP {res.status_code}")
+    data_json = res.json()
+    addr = data_json.get("email_addr")
+    sid = data_json.get("sid_token")
+    if not addr or not sid:
+        raise RuntimeError("Guerrilla missing email_addr or sid_token")
+    return addr, f"guerrilla||{sid}"
 
-        domains_json = domains_res.json()
-        if isinstance(domains_json, dict):
-            domains = domains_json.get("hydra:member") or domains_json.get("member") or []
-        elif isinstance(domains_json, list):
-            domains = domains_json
-        else:
-            domains = []
+async def _create_dropmail_inbox(client):
+    query = """
+    mutation {
+      introduceSession {
+        id
+        addresses {
+          address
+        }
+      }
+    }
+    """
+    res = await client.post(
+        "https://dropmail.me/api/graphql",
+        json={"query": query},
+        headers=TEMP_MAIL_HEADERS
+    )
+    if res.status_code != 200:
+        raise RuntimeError(f"DropMail HTTP {res.status_code}")
+    payload = res.json()
+    session = (payload.get("data") or {}).get("introduceSession") or {}
+    session_id = session.get("id")
+    addresses = session.get("addresses") or []
+    addr = addresses[0].get("address") if addresses and isinstance(addresses[0], dict) else None
+    if not addr or not session_id:
+        raise RuntimeError("DropMail missing address or session id")
+    return addr, f"dropmail||{session_id}"
 
-        public_active = [
-            d["domain"] for d in domains
-            if isinstance(d, dict)
-            and d.get("domain")
-            and d.get("isActive", True)
-            and not d.get("isPrivate", False)
-        ]
-        if public_active:
-            return public_active, None
-
-        fallback_active = [
-            d["domain"] for d in domains
-            if isinstance(d, dict) and d.get("domain") and d.get("isActive", True)
-        ]
-        if fallback_active:
-            return fallback_active, None
-
-        return [], "هیچ دامنه فعالی برگردانده نشد"
-    except Exception as e:
-        return [], f"{type(e).__name__}: {str(e)[:80]}"
+async def _create_onesecmail_inbox(client):
+    domains_res = await client.get(
+        "https://www.1secmail.com/api/v1/?action=getDomainList",
+        headers=TEMP_MAIL_HEADERS
+    )
+    if domains_res.status_code != 200:
+        raise RuntimeError(f"1secmail domains HTTP {domains_res.status_code}")
+    domains = domains_res.json()
+    if not isinstance(domains, list) or not domains:
+        raise RuntimeError("1secmail empty domain list")
+    domain = random.choice(domains)
+    rand_part = "".join(random.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=10))
+    login = f"u{int(time.time()) % 100000}{rand_part}"
+    addr = f"{login}@{domain}"
+    return addr, f"onesecmail||{login}||{domain}"
 
 async def create_mail_tm_account():
-    last_error = "نامشخص"
-    try:
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            for base_url in MAIL_TM_ENDPOINTS:
-                active_domains, dom_err = await get_mail_tm_domains(client, base_url)
-                if not active_domains:
-                    last_error = f"{base_url}/domains -> {dom_err}"
-                    logging.error(f"Mail.tm domains failed: {last_error}")
-                    continue
+    providers = [
+        ("GuerrillaMail", _create_guerrilla_inbox),
+        ("DropMail", _create_dropmail_inbox),
+        ("1secmail", _create_onesecmail_inbox),
+    ]
+    errors = []
+    async with httpx.AsyncClient(timeout=18.0, follow_redirects=True) as client:
+        for name, creator in providers:
+            try:
+                addr, session_pack = await creator(client)
+                if addr and session_pack:
+                    return addr, session_pack, None
+            except Exception as e:
+                err_msg = f"{name}: {type(e).__name__} ({str(e)[:70]})"
+                errors.append(err_msg)
+                logging.warning(f"Temp mail provider failed -> {err_msg}")
+    return None, None, " | ".join(errors) if errors else "همه سرویس‌های ایمیل موقت ناموفق بودند"
 
-                for attempt in range(3):
-                    domain = random.choice(active_domains)
-                    rand_part = "".join(random.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=10))
-                    username = f"u{int(time.time()) % 100000}{rand_part}"
-                    password = f"P{random.randint(100000, 999999)}aA!"
-                    address = f"{username}@{domain}"
-
-                    reg_res = await client.post(
-                        f"{base_url}/accounts",
-                        json={"address": address, "password": password},
-                        headers=MAIL_TM_HEADERS
-                    )
-
-                    if reg_res.status_code in [200, 201]:
-                        token_res = await client.post(
-                            f"{base_url}/token",
-                            json={"address": address, "password": password},
-                            headers=MAIL_TM_HEADERS
-                        )
-                        if token_res.status_code in [200, 201]:
-                            token = token_res.json().get("token")
-                            if token:
-                                return address, f"{base_url}||{token}", None
-                        else:
-                            last_error = f"{base_url}/token -> HTTP {token_res.status_code}: {token_res.text[:80]}"
-                            logging.error(last_error)
-                    elif reg_res.status_code == 429:
-                        last_error = f"{base_url}/accounts -> HTTP 429 (محدودیت نرخ درخواست روی IP سرور)"
-                        logging.warning(last_error)
-                        await asyncio.sleep(2)
-                    else:
-                        last_error = f"{base_url}/accounts -> HTTP {reg_res.status_code}: {reg_res.text[:80]}"
-                        logging.error(last_error)
-                        await asyncio.sleep(1)
-    except Exception as e:
-        last_error = f"{type(e).__name__}: {str(e)[:100]}"
-        logging.error(f"Exception in create_mail_tm_account: {last_error}")
-    return None, None, last_error
-
-# پس‌زمینه برای ساخت ایمیل‌های آماده در صف (Mail.tm)
+# پس‌زمینه برای ساخت ایمیل‌های آماده در صف
 async def prefetch_mail_tm_pool():
     global mail_tm_pool
     while True:
         try:
             if len(mail_tm_pool) < 5:
-                addr, token_pack, _ = await create_mail_tm_account()
-                if addr and token_pack:
-                    mail_tm_pool.append({"address": addr, "token": token_pack})
-                await asyncio.sleep(4)
+                addr, session_pack, _ = await create_mail_tm_account()
+                if addr and session_pack:
+                    mail_tm_pool.append({"address": addr, "token": session_pack})
+                await asyncio.sleep(3)
             else:
                 await asyncio.sleep(25)
         except Exception as e:
             logging.error(f"Error in prefetch pool: {e}")
             await asyncio.sleep(15)
 
-async def check_mail_tm_code(token_pack):
-    if not token_pack:
+async def _check_guerrilla_code(client, sid):
+    list_res = await client.get(
+        "https://api.guerrillamail.com/ajax.php",
+        params={"f": "get_email_list", "sid_token": sid, "seq": "0"},
+        headers=TEMP_MAIL_HEADERS
+    )
+    if list_res.status_code != 200:
+        return {"status": "error", "code": None}
+    msgs = list_res.json().get("list") or []
+    if not msgs:
+        return {"status": "empty", "code": None}
+    for item in msgs[:5]:
+        if not isinstance(item, dict):
+            continue
+        code = extract_otp_from_text(f"{item.get('mail_subject', '')} {item.get('mail_excerpt', '')}")
+        if code:
+            return {"status": "ok", "code": code}
+        mail_id = item.get("mail_id")
+        if mail_id:
+            fetch_res = await client.get(
+                "https://api.guerrillamail.com/ajax.php",
+                params={"f": "fetch_email", "sid_token": sid, "email_id": mail_id},
+                headers=TEMP_MAIL_HEADERS
+            )
+            if fetch_res.status_code == 200:
+                full_mail = fetch_res.json()
+                code = extract_otp_from_text(
+                    f"{full_mail.get('mail_subject', '')} {full_mail.get('mail_body', '')}"
+                )
+                if code:
+                    return {"status": "ok", "code": code}
+    return {"status": "no_code_in_msg", "code": None}
+
+async def _check_dropmail_code(client, session_id):
+    query = """
+    query ($id: ID!) {
+      session(id: $id) {
+        mails {
+          text
+          html
+          subject
+        }
+      }
+    }
+    """
+    res = await client.post(
+        "https://dropmail.me/api/graphql",
+        json={"query": query, "variables": {"id": session_id}},
+        headers=TEMP_MAIL_HEADERS
+    )
+    if res.status_code != 200:
+        return {"status": "error", "code": None}
+    mails = (((res.json().get("data") or {}).get("session") or {}).get("mails")) or []
+    if not mails:
+        return {"status": "empty", "code": None}
+    for m in mails[:5]:
+        if not isinstance(m, dict):
+            continue
+        code = extract_otp_from_text(f"{m.get('subject', '')} {m.get('text', '')} {m.get('html', '')}")
+        if code:
+            return {"status": "ok", "code": code}
+    return {"status": "no_code_in_msg", "code": None}
+
+async def _check_onesecmail_code(client, login, domain):
+    list_res = await client.get(
+        f"https://www.1secmail.com/api/v1/?action=getMessages&login={login}&domain={domain}",
+        headers=TEMP_MAIL_HEADERS
+    )
+    if list_res.status_code != 200:
+        return {"status": "error", "code": None}
+    msgs = list_res.json()
+    if not isinstance(msgs, list) or not msgs:
+        return {"status": "empty", "code": None}
+    for m in msgs[:5]:
+        if not isinstance(m, dict):
+            continue
+        code = extract_otp_from_text(m.get("subject", ""))
+        if code:
+            return {"status": "ok", "code": code}
+        msg_id = m.get("id")
+        if msg_id:
+            read_res = await client.get(
+                f"https://www.1secmail.com/api/v1/?action=readMessage&login={login}&domain={domain}&id={msg_id}",
+                headers=TEMP_MAIL_HEADERS
+            )
+            if read_res.status_code == 200:
+                detail = read_res.json()
+                code = extract_otp_from_text(
+                    f"{detail.get('subject', '')} {detail.get('textBody', '')} {detail.get('htmlBody', '')}"
+                )
+                if code:
+                    return {"status": "ok", "code": code}
+    return {"status": "no_code_in_msg", "code": None}
+
+async def check_mail_tm_code(session_pack):
+    if not session_pack:
         return {"status": "expired", "code": None}
 
-    if "||" in str(token_pack):
-        base_url, token = str(token_pack).split("||", 1)
-    else:
-        base_url, token = MAIL_TM_BASE, str(token_pack)
+    parts = str(session_pack).split("||")
+    provider = parts[0] if parts else ""
 
     try:
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            headers = {
-                "User-Agent": MAIL_TM_HEADERS["User-Agent"],
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/ld+json, application/json"
-            }
-            messages_res = await client.get(f"{base_url}/messages", headers=headers)
-
-            if messages_res.status_code == 401:
-                logging.error(f"{base_url} /messages error: HTTP 401 Unauthorized")
-                return {"status": "unauthorized", "code": None}
-
-            if messages_res.status_code == 429:
-                logging.warning(f"{base_url} /messages rate limit (429)")
-                return {"status": "rate_limit", "code": None}
-
-            if messages_res.status_code != 200:
-                logging.error(f"{base_url} /messages error: HTTP {messages_res.status_code} - {messages_res.text[:200]}")
-                return {"status": "error", "code": None, "detail": f"HTTP {messages_res.status_code}"}
-
-            msgs_json = messages_res.json()
-            if isinstance(msgs_json, dict):
-                messages = msgs_json.get("hydra:member") or msgs_json.get("member") or []
-            elif isinstance(msgs_json, list):
-                messages = msgs_json
+        async with httpx.AsyncClient(timeout=18.0, follow_redirects=True) as client:
+            if provider == "guerrilla" and len(parts) >= 2:
+                return await _check_guerrilla_code(client, parts[1])
+            elif provider == "dropmail" and len(parts) >= 2:
+                return await _check_dropmail_code(client, parts[1])
+            elif provider == "onesecmail" and len(parts) >= 3:
+                return await _check_onesecmail_code(client, parts[1], parts[2])
             else:
-                messages = []
-
-            if not messages:
-                return {"status": "empty", "code": None}
-
-            for msg in messages[:5]:
-                if not isinstance(msg, dict):
-                    continue
-
-                quick_text = " ".join([
-                    str(msg.get("subject") or ""),
-                    str(msg.get("intro") or ""),
-                ])
-                quick_code = extract_otp_from_text(quick_text)
-                if quick_code:
-                    return {"status": "ok", "code": quick_code}
-
-                msg_path = msg.get("@id")
-                if not msg_path and msg.get("id"):
-                    msg_path = f"/messages/{msg['id']}"
-
-                if msg_path:
-                    msg_url = f"{base_url}{msg_path}" if str(msg_path).startswith("/") else f"{base_url}/messages/{msg_path}"
-                    msg_res = await client.get(msg_url, headers=headers)
-                    if msg_res.status_code == 200:
-                        msg_data = msg_res.json()
-                        html_part = msg_data.get("html")
-                        if isinstance(html_part, list):
-                            html_str = " ".join(str(x) for x in html_part)
-                        else:
-                            html_str = str(html_part or "")
-
-                        content = " ".join([
-                            str(msg_data.get("subject") or ""),
-                            str(msg_data.get("intro") or ""),
-                            str(msg_data.get("text") or ""),
-                            html_str,
-                        ])
-                        code = extract_otp_from_text(content)
-                        if code:
-                            return {"status": "ok", "code": code}
-
-                        source_url = msg_data.get("sourceUrl")
-                        if not source_url and msg.get("id"):
-                            source_url = f"/sources/{msg['id']}"
-                        if source_url:
-                            full_src_url = f"{base_url}{source_url}" if str(source_url).startswith("/") else str(source_url)
-                            src_res = await client.get(full_src_url, headers=headers)
-                            if src_res.status_code == 200:
-                                src_json = src_res.json()
-                                raw_mime = src_json.get("data", "") if isinstance(src_json, dict) else str(src_json)
-                                code = extract_otp_from_text(raw_mime)
-                                if code:
-                                    return {"status": "ok", "code": code}
-                    else:
-                        logging.error(f"{base_url} {msg_url} error: HTTP {msg_res.status_code}")
-
-            return {"status": "no_code_in_msg", "code": None}
+                return {"status": "expired", "code": None}
     except Exception as e:
         logging.error(f"Exception in check_mail_tm_code: {e}")
-        return {"status": "error", "code": None, "detail": str(e)[:80]}
+        return {"status": "error", "code": None}
 
 # ==========================================
 # توابع کمکی زمان و مصرف روزانه
@@ -667,9 +669,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     markup = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 دریافت کد", callback_data=f"get_code_mtm_{req_key}")]])
                     await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=markup)
                 else:
-                    detail_txt = f"\n\n🔍 **علت دقیق خطای سرور:** `{err_detail}`" if (user_id == ADMIN_ID and err_detail) else ""
+                    detail_txt = f"\n\n🔍 **جزئیات:** `{err_detail}`" if (user_id == ADMIN_ID and err_detail) else ""
                     await update.message.reply_text(
-                        f"❌ خطا در دریافت ایمیل از Mail.tm. لطفاً دوباره تلاش کنید.{detail_txt}",
+                        f"❌ در حال حاضر سرویس‌های ایمیل موقت پاسخ ندادند. لطفاً چند ثانیه بعد دوباره بزنید.{detail_txt}",
                         parse_mode="Markdown"
                     )
                 return
