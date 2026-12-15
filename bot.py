@@ -196,8 +196,11 @@ async def create_mail_tm_account():
     return None, None
 
 # ==========================================
-# توابع مربوط به Catchmail (رایگان و بدون نیاز به ثبت‌نام)
+# توابع مربوط به Catchmail (مطابق مستندات رسمی API)
 # ==========================================
+catchmail_last_request_ts = 0.0
+catchmail_lock = asyncio.Lock()
+
 def generate_catchmail_address(domain="catchmail.io"):
     clean_domain = domain.strip().lstrip("@")
     username = f"tg{int(time.time())}{random.randint(1000, 9999)}"
@@ -213,33 +216,83 @@ def extract_otp_from_text(raw_text):
         return codes[-1]
     return None
 
+def get_catchmail_headers():
+    headers = {"Accept": "application/json"}
+    api_key = (config_db.get("catchmail_api_key") or os.environ.get("CATCHMAIL_API_KEY") or "").strip()
+    if api_key:
+        headers["X-API-Key"] = api_key
+    return headers
+
+async def catchmail_get(client, url, params):
+    global catchmail_last_request_ts
+    headers = get_catchmail_headers()
+    has_api_key = "X-API-Key" in headers
+
+    async with catchmail_lock:
+        if not has_api_key:
+            elapsed = time.monotonic() - catchmail_last_request_ts
+            if catchmail_last_request_ts > 0 and elapsed < 20.5:
+                await asyncio.sleep(20.5 - elapsed)
+
+        res = await client.get(url, params=params, headers=headers)
+        catchmail_last_request_ts = time.monotonic()
+
+        if res.status_code == 429:
+            retry_after = res.headers.get("Retry-After")
+            try:
+                wait_sec = float(retry_after) if retry_after else 20.5
+            except ValueError:
+                wait_sec = 20.5
+            await asyncio.sleep(min(max(wait_sec, 1.0), 30.0))
+            res = await client.get(url, params=params, headers=headers)
+            catchmail_last_request_ts = time.monotonic()
+
+        return res
+
 async def check_catchmail_code(email_address):
     if not email_address:
-        return None
-    client_kwargs = {"timeout": 15.0}
+        return {"status": "error", "error": "آدرس ایمیل نامعتبر است."}
+
+    client_kwargs = {"timeout": 25.0}
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            mailbox_res = await client.get(
+            mailbox_res = await catchmail_get(
+                client,
                 f"{CATCHMAIL_BASE}/api/v1/mailbox",
-                params={"address": email_address, "page": 1, "page_size": 10}
+                {"address": email_address}
             )
+            if mailbox_res.status_code == 429:
+                retry_after = mailbox_res.headers.get("Retry-After", "20")
+                return {"status": "rate_limit", "retry_after": retry_after}
+
             if mailbox_res.status_code != 200:
                 logging.error(f"Catchmail mailbox error ({email_address}): HTTP {mailbox_res.status_code} - {mailbox_res.text[:200]}")
-                return None
+                return {"status": "error", "error": f"HTTP {mailbox_res.status_code}"}
 
             mailbox_data = mailbox_res.json()
             messages = mailbox_data.get("messages", [])
             if not messages:
-                return None
+                return {"status": "empty"}
 
             for msg in messages[:3]:
                 msg_id = msg.get("id")
                 if not msg_id:
                     continue
-                msg_res = await client.get(
+
+                # ابتدا موضوع پیام در لیست بررسی می‌شود تا در صورت وجود کد، درخواست اضافه ارسال نشود
+                subject_code = extract_otp_from_text(msg.get("subject") or "")
+                if subject_code:
+                    return {"status": "ok", "code": subject_code}
+
+                msg_res = await catchmail_get(
+                    client,
                     f"{CATCHMAIL_BASE}/api/v1/message/{msg_id}",
-                    params={"mailbox": email_address}
+                    {"mailbox": email_address}
                 )
+                if msg_res.status_code == 429:
+                    retry_after = msg_res.headers.get("Retry-After", "20")
+                    return {"status": "rate_limit", "retry_after": retry_after}
+
                 if msg_res.status_code == 200:
                     msg_data = msg_res.json()
                     body = msg_data.get("body")
@@ -253,17 +306,17 @@ async def check_catchmail_code(email_address):
 
                     combined = " ".join([
                         str(msg_data.get("subject") or ""),
-                        str(msg_data.get("text") or ""),
-                        str(msg_data.get("intro") or ""),
-                        str(body_text),
                         str(body_html),
+                        str(body_text),
                     ])
                     code = extract_otp_from_text(combined)
                     if code:
-                        return code
+                        return {"status": "ok", "code": code}
+
+            return {"status": "empty"}
     except Exception as e:
         logging.error(f"Exception in check_catchmail_code ({email_address}): {e}")
-    return None
+        return {"status": "error", "error": str(e)}
 
 # پس‌زمینه برای ساخت ایمیل‌های آماده در صف (Mail.tm)
 async def prefetch_mail_tm_pool():
@@ -435,6 +488,7 @@ def get_email_admin_keyboard(current_server="1"):
     return ReplyKeyboardMarkup([
         [s1, s2],
         [s3, s4],
+        ["🔑 کلید API Catchmail", "🌐 دامنه Catchmail"],
         ["🔙 بازگشت به تنظیمات"]
     ], resize_keyboard=True)
 
@@ -775,6 +829,44 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=get_email_admin_keyboard(curr_server),
             parse_mode="Markdown"
         )
+        return
+
+    if text == "🔑 کلید API Catchmail":
+        admin_states[user_id] = "WAITING_CATCHMAIL_API_KEY"
+        await update.message.reply_text(
+            "🔑 لطفاً کلید عمومی API سایت Catchmail را ارسال کنید (جهت ارسال در هدر `X-API-Key` و حذف محدودیت ۲۰ ثانیه، یا برای حالت رایگان بدون کلید عدد `0` را بفرستید):",
+            parse_mode="Markdown",
+            reply_markup=get_cancel_keyboard()
+        )
+        return
+
+    if state == "WAITING_CATCHMAIL_API_KEY":
+        val = text.strip()
+        config_db["catchmail_api_key"] = "" if val == "0" else val
+        await save_db_async("config", config_db)
+        msg_txt = "✅ حالت رایگان بدون API Key فعال شد." if val == "0" else "✅ کلید API سایت Catchmail با موفقیت ثبت شد."
+        await update.message.reply_text(msg_txt, reply_markup=get_email_admin_keyboard(config_db.get("email_server", "mail_tm")))
+        admin_states.pop(user_id, None)
+        return
+
+    if text == "🌐 دامنه Catchmail":
+        admin_states[user_id] = "WAITING_CATCHMAIL_DOMAIN"
+        curr_dom = config_db.get("catchmail_domain", CATCHMAIL_DEFAULT_DOMAIN)
+        await update.message.reply_text(
+            f"🌐 دامنه فعلی Catchmail: `{curr_dom}`\n\nلطفاً دامنه جدید (مثلاً `catchmail.io` یا دامنه اختصاصی متصل به `smtp.catchmail.io`) را ارسال کنید:",
+            parse_mode="Markdown",
+            reply_markup=get_cancel_keyboard()
+        )
+        return
+
+    if state == "WAITING_CATCHMAIL_DOMAIN":
+        new_dom = text.strip().lstrip("@")
+        if new_dom:
+            config_db["catchmail_domain"] = new_dom
+            catchmail_pool.clear()
+            await save_db_async("config", config_db)
+            await update.message.reply_text(f"✅ دامنه Catchmail به `{new_dom}` تغییر یافت.", parse_mode="Markdown", reply_markup=get_email_admin_keyboard(config_db.get("email_server", "mail_tm")))
+        admin_states.pop(user_id, None)
         return
 
     if text in [
@@ -1256,17 +1348,38 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("❌ نشست این ایمیل منقضی شده است.", show_alert=True)
             return
 
-        code = await check_catchmail_code(email_addr)
-        if code:
+        await query.answer("⏳ در حال بررسی صندوق ایمیل Catchmail...")
+        result = await check_catchmail_code(email_addr)
+        status = result.get("status")
+
+        if status == "ok" and result.get("code"):
             await context.bot.send_message(
                 chat_id=query.message.chat_id,
-                text=f"Code : `{code}`",
+                text=f"Code : `{result['code']}`",
                 reply_to_message_id=query.message.message_id,
                 parse_mode="Markdown"
             )
-            await query.answer("✅ کد دریافت شد.")
+        elif status == "rate_limit":
+            wait_sec = result.get("retry_after", "20")
+            await context.bot.send_message(
+                chat_id=query.message.chat_id,
+                text=f"⏳ محدودیت درخواست Catchmail (هر ۲۰ ثانیه ۱ درخواست). لطفاً `{wait_sec}` ثانیه صبر کرده و دوباره دکمه دریافت کد را بزنید.",
+                reply_to_message_id=query.message.message_id,
+                parse_mode="Markdown"
+            )
+        elif status == "error":
+            await context.bot.send_message(
+                chat_id=query.message.chat_id,
+                text=f"⚠️ خطا در ارتباط با سرور Catchmail: `{result.get('error', 'نامشخص')}`",
+                reply_to_message_id=query.message.message_id,
+                parse_mode="Markdown"
+            )
         else:
-            await query.answer("❌ هنوز کدی دریافت نشده است. لطفاً چند لحظه بعد مجدداً تلاش کنید.", show_alert=True)
+            await context.bot.send_message(
+                chat_id=query.message.chat_id,
+                text="❌ هنوز کدی دریافت نشده است. لطفاً ۲۰ ثانیه صبر کرده و دوباره دکمه دریافت کد را بزنید.",
+                reply_to_message_id=query.message.message_id
+            )
         return
 
     if action.startswith("get_code_api_"):
