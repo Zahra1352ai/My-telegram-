@@ -119,24 +119,10 @@ def start_keep_alive() -> None:
 
 
 def get_main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
-    rows = [
-        ["🚀 ساخت اکانت", "🛠 مدیریت اکانت ها"],
-        ["📊 آمار اکانت ها", "⚙️ تنظیمات"],
-        ["⚙️ System Toggle", "🗑️ Delete by Country"],
-        ["📤 Export by Country", "💵 Set Email Price"],
-    ]
-    if user_id == ADMIN_ID:
-        rows.append(["⚙️ Admin Panel"])
-    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
-
-
-def get_admin_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup([
         ["🚀 ساخت اکانت", "🛠 مدیریت اکانت ها"],
-        ["📊 آمار اکانت ها", "⚙️ تنظیمات"],
-        ["🗑️ Delete by Country", "📤 Export by Country"],
-        ["💵 Set Email Price", "⚙️ System Toggle"],
-        ["🔙 بازگشت به منوی اصلی"],
+        ["📊 آمار اکانت ها"],
+        ["⚙️ تنظیمات"],
     ], resize_keyboard=True)
 
 
@@ -154,10 +140,33 @@ def get_management_keyboard() -> ReplyKeyboardMarkup:
     ], resize_keyboard=True)
 
 
+def get_logout_choice_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup([
+        ["همه 🗑️", "شماره 📱"],
+        ["🔙 بازگشت به مدیریت اکانت ها"],
+    ], resize_keyboard=True)
+
+
+def get_target_selection_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup([
+        ["همه 🗑️", "شماره 📱"],
+        ["🔙 بازگشت به تنظیمات اکانت"],
+    ], resize_keyboard=True)
+
+
+def get_anti_login_menu_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup([
+        ["فعال ✅", "غیر فعال ❌"],
+        ["🔙 بازگشت به تنظیمات اکانت"],
+    ], resize_keyboard=True)
+
+
 def get_account_settings_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup([
-        ["🛡️ آنتی لاگین", "📝 تنظیم رمز دو مرحله‌ای"],
+        ["خروج از حساب ها ❌", "🛡️ آنتی لاگین"],
+        ["📝 تنظیم رمز دو مرحله‌ای", "🔐 رمز دو مرحله‌ای"],
         ["🗑️ حذف رمز دو مرحله‌ای", "👁️ نمایش رمز دو مرحله‌ای"],
+        ["🔎 بررسی حساب ها"],
         ["🔙 بازگشت به مدیریت اکانت ها"],
     ], resize_keyboard=True)
 
@@ -175,9 +184,9 @@ def get_settings_keyboard() -> ReplyKeyboardMarkup:
 
 def get_proxy_menu_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup([
-        ["افزودن پروکسی ➕", "حذف پروکسی 🗑️"],
-        ["لیست پروکسی‌ها 📋", "دریافت توکن پروکسی 🔑"],
-        ["دریافت API پروکسی ⚡", "🔙 بازگشت به تنظیمات"],
+        ["➕ Add Proxy", "🗑 Delete All Proxies"],
+        ["📋 View Proxies", "🔑 Set Proxy Token"],
+        ["⚡ Set Proxy API URL", "🔙 بازگشت به تنظیمات"],
     ], resize_keyboard=True)
 
 
@@ -266,7 +275,7 @@ def _format_email_settings_text(cfg: Dict[str, Any]) -> str:
     venus_key = str(cfg.get("email_token") or DEFAULT_VENUS_API_KEY or "").strip()
     venus_url = str(cfg.get("email_api_url") or DEFAULT_VENUS_BASE_URL or "").strip()
     return (
-        f"📧 **تنظیمات سرور ایمیل**\n\n"
+        "📧 **تنظیمات سرور ایمیل**\n\n"
         f"🟢 **سرور فعال:** `{server_display}`\n"
         f"💵 **قیمت ایمیل:** `${e_price:.3f} USD`\n"
         f"🔑 **Venus API Key:** `{'Configured' if venus_key else 'Not Set'}`\n"
@@ -274,7 +283,20 @@ def _format_email_settings_text(cfg: Dict[str, Any]) -> str:
         f"🔑 **MeowMail API Key:** `{'Configured' if vm_key else 'Not Set'}`\n"
         f"🌐 **MeowMail Domain:** `{vm_dom}`\n"
         f"🔑 **Catchmail API Key:** `{'Configured' if cm_key else 'Not Set'}`\n"
-        f"🌐 **Catchmail Domain:** `{cm_dom}`"
+        f"🌐 **Catchmail Domain:** `{cm_dom}`\n\n"
+        "سرور مورد نظر را انتخاب کنید:"
+    )
+
+
+def _format_proxy_settings_text(cfg: Dict[str, Any]) -> str:
+    plist = get_proxies_list()
+    p_tok = str(cfg.get("proxy_token") or "").strip()
+    p_url = str(cfg.get("proxy_api_url") or "").strip()
+    return (
+        "🌐 **مدیریت پروکسی**\n\n"
+        f"📦 **تعداد پروکسی‌ها:** `{len(plist)}`\n"
+        f"🔑 **Proxy Token:** `{'Configured' if p_tok else 'Not Set'}`\n"
+        f"⚡ **Proxy API URL:** `{p_url or 'Not Set'}`"
     )
 
 
@@ -475,7 +497,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    if text == "افزودن پروکسی ➕":
+    if text == "➕ Add Proxy":
         admin_states[user_id] = "WAITING_PROXIES"
         await update.message.reply_text(
             "پروکسی‌ها را (هر خط یک پروکسی، مثلاً `socks5://user:pass@host:port`) ارسال کنید یا `clear` بفرستید:",
@@ -498,13 +520,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"✅ {len(lines)} پروکسی اضافه شد (مجموع: {len(existing)}).", reply_markup=get_proxy_menu_keyboard())
         return
 
-    if text == "حذف پروکسی 🗑️":
+    if text == "🗑 Delete All Proxies":
         save_proxies_list([])
         kv_set("proxy_cursor", 0)
         await update.message.reply_text("🗑️ فایل/لیست پروکسی‌ها پاک شد.", reply_markup=get_proxy_menu_keyboard())
         return
 
-    if text == "لیست پروکسی‌ها 📋":
+    if text == "📋 View Proxies":
         proxies = get_proxies_list()
         if not proxies:
             await update.message.reply_text("❌ هیچ پروکسی‌ای ثبت نشده است.", reply_markup=get_proxy_menu_keyboard())
@@ -513,7 +535,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"📋 **پروکسی‌ها ({len(proxies)}):**\n\n{preview}", parse_mode="Markdown", reply_markup=get_proxy_menu_keyboard())
         return
 
-    if text == "دریافت توکن پروکسی 🔑":
+    if text == "🔑 Set Proxy Token":
         admin_states[user_id] = "WAITING_PROXY_TOKEN"
         curr = cfg.get("proxy_token") or "تنظیم نشده"
         await update.message.reply_text(f"🔑 توکن فعلی: `{curr}`\nتوکن جدید را ارسال کنید:", parse_mode="Markdown", reply_markup=ReplyKeyboardMarkup([["🔙 بازگشت به تنظیمات"]], resize_keyboard=True))
@@ -526,7 +548,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("✅ توکن پروکسی ذخیره شد.", reply_markup=get_proxy_menu_keyboard())
         return
 
-    if text == "دریافت API پروکسی ⚡":
+    if text == "⚡ Set Proxy API URL":
         admin_states[user_id] = "WAITING_PROXY_API"
         curr = cfg.get("proxy_api_url") or "تنظیم نشده"
         await update.message.reply_text(f"⚡ API فعلی: `{curr}`\nآدرس API جدید را ارسال کنید:", parse_mode="Markdown", reply_markup=ReplyKeyboardMarkup([["🔙 بازگشت به تنظیمات"]], resize_keyboard=True))
