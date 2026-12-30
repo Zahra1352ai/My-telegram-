@@ -1,4 +1,0 @@
-python-telegram-bot
-faker
-httpx
-tempmail10min
