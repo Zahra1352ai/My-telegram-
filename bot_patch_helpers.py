@@ -52,13 +52,10 @@ def build_delivery_artifacts(
             two_fa = str(acc.get("two_fa") or "").strip()
             filename = f"{phone}.session"
             caption = (
-                f"📁 Session: +{phone}
-"
+                f"📁 Session: +{phone}\n"
                 f"🌍 Country: {country}"
-                + (f"
-📧 Email: {email}" if email else "")
-                + (f"
-🔐 2FA: {two_fa}" if two_fa else "")
+                + (f"\n📧 Email: {email}" if email else "")
+                + (f"\n🔐 2FA: {two_fa}" if two_fa else "")
             )
             artifacts.append((filename, session_plain.encode("utf-8"), caption))
         return artifacts
@@ -94,8 +91,7 @@ def build_delivery_artifacts(
             "email": acc.get("email", ""),
             "two_fa": acc.get("two_fa", ""),
         }, ensure_ascii=False))
-    return [(f"{prefix}_accounts.jsonl", "
-".join(lines).encode("utf-8"), f"📄 JSONL ({len(accounts)} اکانت)")]
+    return [(f"{prefix}_accounts.jsonl", "\n".join(lines).encode("utf-8"), f"📄 JSONL ({len(accounts)} اکانت)")]
 
 
 def get_account_with_session(phone: str) -> Optional[Dict[str, Any]]:

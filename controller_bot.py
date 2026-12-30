@@ -265,19 +265,17 @@ def _format_email_settings_text(cfg: Dict[str, Any]) -> str:
     cm_dom = str(cfg.get("catchmail_domain") or "").strip() or "catchmail.io"
     venus_key = str(cfg.get("email_token") or DEFAULT_VENUS_API_KEY or "").strip()
     venus_url = str(cfg.get("email_api_url") or DEFAULT_VENUS_BASE_URL or "").strip()
-    lines = [
-        "📧 **تنظیمات سرور ایمیل**",
-        "",
-        f"🟢 **سرور فعال:** `{server_display}`",
-        f"💵 **قیمت ایمیل:** `${e_price:.3f} USD`",
-        f"🔑 **Venus API Key:** `{'Configured' if venus_key else 'Not Set'}`",
-        f"🔗 **Venus API URL:** `{venus_url}`",
-        f"🔑 **MeowMail API Key:** `{'Configured' if vm_key else 'Not Set'}`",
-        f"🌐 **MeowMail Domain:** `{vm_dom}`",
-        f"🔑 **Catchmail API Key:** `{'Configured' if cm_key else 'Not Set'}`",
-        f"🌐 **Catchmail Domain:** `{cm_dom}`",
-    ]
-    return "\n".join(lines)
+    return (
+        f"📧 **تنظیمات سرور ایمیل**\n\n"
+        f"🟢 **سرور فعال:** `{server_display}`\n"
+        f"💵 **قیمت ایمیل:** `${e_price:.3f} USD`\n"
+        f"🔑 **Venus API Key:** `{'Configured' if venus_key else 'Not Set'}`\n"
+        f"🔗 **Venus API URL:** `{venus_url}`\n"
+        f"🔑 **MeowMail API Key:** `{'Configured' if vm_key else 'Not Set'}`\n"
+        f"🌐 **MeowMail Domain:** `{vm_dom}`\n"
+        f"🔑 **Catchmail API Key:** `{'Configured' if cm_key else 'Not Set'}`\n"
+        f"🌐 **Catchmail Domain:** `{cm_dom}`"
+    )
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -405,12 +403,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         anti_status = "روشن 🟢" if cfg.get("anti_login", True) else "خاموش 🔴"
         tfa_pass = cfg.get("password_2fa") or "تنظیم نشده"
         await update.message.reply_text(
-            "\n".join([
-                "⚙️ **تنظیمات اکانت**",
-                f"• رمز دو مرحله‌ای: `{cfg.get('use_2fa', False)}`",
-                f"• رمز ثبت‌شده: `{tfa_pass}`",
-                f"• آنتی لاگین: {anti_status}",
-            ]),
+            f"⚙️ **تنظیمات اکانت**\n• رمز دو مرحله‌ای: `{cfg.get('use_2fa', False)}`\n• رمز ثبت‌شده: `{tfa_pass}`\n• آنتی لاگین: {anti_status}",
             parse_mode="Markdown",
             reply_markup=get_account_settings_keyboard(),
         )
@@ -419,9 +412,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text == "🛡️ آنتی لاگین":
         cfg["anti_login"] = not cfg.get("anti_login", True)
         save_config(cfg)
-        status_lbl = "روشن 🟢" if cfg["anti_login"] else "خاموش 🔴"
         await update.message.reply_text(
-            f"🛡️ آنتی لاگین: `{status_lbl}`",
+            f"🛡️ آنتی لاگین: `{'روشن 🟢' if cfg['anti_login'] else 'خاموش 🔴'}`",
             parse_mode="Markdown",
             reply_markup=get_account_settings_keyboard(),
         )
@@ -524,11 +516,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text == "دریافت توکن پروکسی 🔑":
         admin_states[user_id] = "WAITING_PROXY_TOKEN"
         curr = cfg.get("proxy_token") or "تنظیم نشده"
-        await update.message.reply_text(
-            f"🔑 توکن فعلی: `{curr}`\nتوکن جدید را ارسال کنید:",
-            parse_mode="Markdown",
-            reply_markup=ReplyKeyboardMarkup([["🔙 بازگشت به تنظیمات"]], resize_keyboard=True),
-        )
+        await update.message.reply_text(f"🔑 توکن فعلی: `{curr}`\nتوکن جدید را ارسال کنید:", parse_mode="Markdown", reply_markup=ReplyKeyboardMarkup([["🔙 بازگشت به تنظیمات"]], resize_keyboard=True))
         return
 
     if state == "WAITING_PROXY_TOKEN":
@@ -541,11 +529,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text == "دریافت API پروکسی ⚡":
         admin_states[user_id] = "WAITING_PROXY_API"
         curr = cfg.get("proxy_api_url") or "تنظیم نشده"
-        await update.message.reply_text(
-            f"⚡ API فعلی: `{curr}`\nآدرس API جدید را ارسال کنید:",
-            parse_mode="Markdown",
-            reply_markup=ReplyKeyboardMarkup([["🔙 بازگشت به تنظیمات"]], resize_keyboard=True),
-        )
+        await update.message.reply_text(f"⚡ API فعلی: `{curr}`\nآدرس API جدید را ارسال کنید:", parse_mode="Markdown", reply_markup=ReplyKeyboardMarkup([["🔙 بازگشت به تنظیمات"]], resize_keyboard=True))
         return
 
     if state == "WAITING_PROXY_API":
@@ -726,12 +710,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         accounts = kv_get("accounts_pool", {})
         by_country = kv_get("accounts_by_country", {})
         await update.message.reply_text(
-            "\n".join([
-                "🔢 **آمار شماره‌ها**",
-                f"• کل: `{len(accounts)}`",
-                f"• کشورها: `{len(by_country)}`",
-                f"• تحویل فعال: `{get_delivery_mode(cfg)}`",
-            ]),
+            f"🔢 **آمار شماره‌ها**\n• کل: `{len(accounts)}`\n• کشورها: `{len(by_country)}`\n• تحویل فعال: `{get_delivery_mode(cfg)}`",
             parse_mode="Markdown",
             reply_markup=get_settings_keyboard(),
         )
@@ -740,8 +719,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text == "⚙️ System Toggle":
         cfg["active"] = not cfg.get("active", True)
         save_config(cfg)
-        status_txt = "ONLINE 🟢" if cfg["active"] else "OFFLINE 🔴"
-        await update.message.reply_text(f"Status: {status_txt}")
+        await update.message.reply_text(f"Status: {'ONLINE 🟢' if cfg['active'] else 'OFFLINE 🔴'}")
         return
 
     if text == "🗑️ Delete by Country":

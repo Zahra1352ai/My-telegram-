@@ -255,8 +255,7 @@ class EmailProvider:
                 for msg in messages[:5]:
                     subj = str(msg.get("subject", ""))
                     body = str(msg.get("body", ""))
-                    m = re.findall(r"(?<!\d)(\d{5,6})(?!\d)", f"{subj}
-{body}")
+                    m = re.findall(r"(?<!\d)(\d{5,6})(?!\d)", f"{subj}\n{body}")
                     if m:
                         return m[-1]
                 return None
@@ -276,9 +275,7 @@ class EmailProvider:
                 subj = str(msg.get("subject", ""))
                 txt = str(msg.get("text_body") or msg.get("text") or "")
                 html = re.sub(r"<[^>]+>", " ", str(msg.get("html_body") or msg.get("html") or ""))
-                m = re.findall(r"(?<!\d)(\d{5,6})(?!\d)", f"{subj}
-{txt}
-{html}")
+                m = re.findall(r"(?<!\d)(\d{5,6})(?!\d)", f"{subj}\n{txt}\n{html}")
                 if m:
                     return m[-1]
         except Exception as e:
