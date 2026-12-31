@@ -29,7 +29,10 @@ from bot_patch_helpers import (
     build_delivery_artifacts,
     get_phone_stats_by_country,
     export_phones_txt_by_status,
+    get_next_undelivered_account,
+    mark_account_manual_handoff,
 )
+from account_worker import fetch_latest_login_code, logout_single_session
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -49,6 +52,7 @@ DEFAULT_CATCHMAIL_API_KEY = os.getenv("CATCHMAIL_API_KEY", "")
 
 init_db()
 admin_states: Dict[int, str] = {}
+admin_selected_phone: Dict[int, str] = {}
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "active": True,
@@ -69,6 +73,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "catchmail_domain": "",
     "proxy_token": "",
     "proxy_api_url": "",
+    "receiver_api_enabled": False,
+    "receiver_api_url": "",
+    "receiver_api_key": "",
 }
 
 
@@ -138,10 +145,7 @@ async def _deny_non_admin(update: Update) -> bool:
     return True
 
 
-# ==================== KEYBOARDS ====================
-
 def get_main_keyboard() -> ReplyKeyboardMarkup:
-    """Main menu matching the exact 3-item + Settings layout."""
     return ReplyKeyboardMarkup([
         ["🚀 ساخت اکانت", "🛠 مدیریت اکانت ها"],
         ["📊 آمار اکانت ها"],
@@ -150,15 +154,23 @@ def get_main_keyboard() -> ReplyKeyboardMarkup:
 
 
 def get_settings_keyboard() -> ReplyKeyboardMarkup:
-    """All other menus consolidated inside Settings."""
     return ReplyKeyboardMarkup([
         ["📁 ارسال فایل شماره‌ها", "🌍 تغییر کشور"],
         ["پروکسی 🌐", "ایمیل 📧"],
-        ["تحویل اکانت 📦", "📊 آمار شماره"],
-        ["📤 خروجی شماره", "🗑️ حذف"],
-        ["لاگ و عیب‌یابی 📋", "مدیریت Workerها ⚙️"],
-        ["بکاپ و خروجی 💾", "وضعیت پل 🔌"],
-        ["🔙 بازگشت به منوی اصلی"],
+        ["API رسیور 🔗", "تحویل اکانت 📦"],
+        ["📊 آمار شماره", "📤 خروجی شماره"],
+        ["🗑️ حذف", "لاگ و عیب‌یابی 📋"],
+        ["مدیریت Workerها ⚙️", "بکاپ و خروجی 💾"],
+        ["وضعیت پل 🔌", "🔙 بازگشت به منوی اصلی"],
+    ], resize_keyboard=True)
+
+
+def get_receiver_api_keyboard(enabled: bool = False) -> ReplyKeyboardMarkup:
+    status_row = ["✅ فعال" if enabled else "فعال", "❌ غیرفعال" if not enabled else "غیرفعال"]
+    return ReplyKeyboardMarkup([
+        status_row,
+        ["🔗 تنظیم API رسیور", "🔑 تنظیم کلید API رسیور"],
+        ["📋 وضعیت API رسیور", "🔙 بازگشت به تنظیمات"],
     ], resize_keyboard=True)
 
 
@@ -171,8 +183,16 @@ def get_creation_keyboard() -> ReplyKeyboardMarkup:
 
 def get_management_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup([
-        ["📋 لیست اکانت‌ها", "⚙️ تنظیمات اکانت"],
-        ["🔙 بازگشت به منوی اصلی"],
+        ["📋 لیست اکانت‌ها", "📤 تحویل دستی به رسیور"],
+        ["⚙️ تنظیمات اکانت", "🔙 بازگشت به منوی اصلی"],
+    ], resize_keyboard=True)
+
+
+def get_manual_handoff_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup([
+        ["📱 دریافت شماره بعدی"],
+        ["🔑 دریافت کد", "🚪 خروج از اکانت (فقط همین نشست)"],
+        ["✅ ثبت تحویل دستی شد", "🔙 بازگشت به مدیریت اکانت ها"],
     ], resize_keyboard=True)
 
 
@@ -276,7 +296,19 @@ def get_backup_menu_keyboard() -> ReplyKeyboardMarkup:
     ], resize_keyboard=True)
 
 
-# ==================== FORMATTERS ====================
+def _format_receiver_api_text(cfg: Dict[str, Any]) -> str:
+    enabled = bool(cfg.get("receiver_api_enabled", False))
+    url = str(cfg.get("receiver_api_url") or "").strip() or "تنظیم نشده"
+    has_key = "تنظیم شده ✅" if str(cfg.get("receiver_api_key") or "").strip() else "تنظیم نشده"
+    return "\n".join([
+        "🔗 تنظیمات API رسیور",
+        "",
+        f"🚦 وضعیت ارسال مستقیم به رسیور: {'فعال ✅' if enabled else 'غیرفعال ❌'}",
+        f"🌐 آدرس API: {url}",
+        f"🔑 کلید/امضای API: {has_key}",
+        "📁 ارسال فایل سشن به ادمین: همیشه فعال ✅",
+    ])
+
 
 def _format_phone_stats_table() -> str:
     stats = get_phone_stats_by_country()
@@ -381,6 +413,7 @@ def _format_bridge_status_text(cfg: Dict[str, Any]) -> str:
     vm_key = bool(str(cfg.get("meowmail_api_key") or DEFAULT_MEOWMAIL_API_KEY or "").strip())
     cm_key = bool(str(cfg.get("catchmail_api_key") or DEFAULT_CATCHMAIL_API_KEY or "").strip())
     venus_key = bool(str(cfg.get("email_token") or DEFAULT_VENUS_API_KEY or "").strip())
+    rec_api = "فعال ✅" if cfg.get("receiver_api_enabled") else "غیرفعال ❌"
     err_block = "\n".join(f"• {e}" for e in errs) if errs else "• خطای اخیر ثبت نشده است."
     return "\n".join([
         "🔌 وضعیت پل و کنترل",
@@ -389,6 +422,7 @@ def _format_bridge_status_text(cfg: Dict[str, Any]) -> str:
         f"🌍 کشور مقصد: {country}",
         f"📥 شماره‌های مانده در صف: {q_cnt}",
         f"📧 سرور ایمیل فعال: {srv}",
+        f"🔗 API رسیور: {rec_api}",
         f"🌐 تعداد پروکسی‌ها: {len(plist)}",
         f"🔐 کلیدها: Venus={venus_key} | MeowMail={vm_key} | Catchmail={cm_key}",
         "",
@@ -435,8 +469,6 @@ def _format_worker_status_text() -> str:
     ])
 
 
-# ==================== HANDLERS ====================
-
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await _deny_non_admin(update):
         return
@@ -474,7 +506,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cfg = get_config()
     state = admin_states.get(uid)
 
-    # Navigation resets
     if text == "🔙 بازگشت به منوی اصلی":
         admin_states.pop(uid, None)
         await update.message.reply_text("منوی اصلی کنترل:", reply_markup=get_main_keyboard())
@@ -488,7 +519,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🛠 مدیریت اکانت‌ها:", reply_markup=get_management_keyboard())
         return
 
-    # State-driven inputs
     state_map = {
         "SET_VENUS_KEY": ("email_token", "✅ Venus API Key ذخیره شد.", "email"),
         "SET_VENUS_URL": ("email_api_url", "✅ Venus API URL ذخیره شد.", "email"),
@@ -498,13 +528,20 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "SET_CATCHMAIL_DOMAIN": ("catchmail_domain", "✅ Catchmail Domain ذخیره شد.", "email"),
         "SET_PROXY_TOKEN": ("proxy_token", "✅ Proxy Token ذخیره شد.", "proxy"),
         "SET_PROXY_URL": ("proxy_api_url", "✅ Proxy API URL ذخیره شد.", "proxy"),
+        "SET_RECEIVER_API_URL": ("receiver_api_url", "✅ آدرس API رسیور ذخیره شد.", "receiver"),
+        "SET_RECEIVER_API_KEY": ("receiver_api_key", "✅ کلید API رسیور ذخیره شد.", "receiver"),
     }
     if state in state_map:
         field, msg, menu = state_map[state]
         cfg[field] = text
         save_config(cfg)
         admin_states.pop(uid, None)
-        kb = get_email_menu_keyboard(cfg.get("email_server")) if menu == "email" else get_proxy_menu_keyboard()
+        if menu == "email":
+            kb = get_email_menu_keyboard(cfg.get("email_server"))
+        elif menu == "receiver":
+            kb = get_receiver_api_keyboard(bool(cfg.get("receiver_api_enabled", False)))
+        else:
+            kb = get_proxy_menu_keyboard()
         await update.message.reply_text(msg, reply_markup=kb)
         return
 
@@ -549,7 +586,131 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("✅ رمز دو مرحله‌ای ذخیره و فعال شد.", reply_markup=get_account_settings_keyboard())
         return
 
-    # ==================== MAIN MENU (3 + SETTINGS) ====================
+    # Manual handoff to receiver bot
+    if text == "📤 تحویل دستی به رسیور":
+        admin_states[uid] = "MENU_MANUAL_HANDOFF"
+        acc = get_next_undelivered_account()
+        if acc:
+            admin_selected_phone[uid] = str(acc.get("phone", ""))
+            msg = (
+                "📤 تحویل دستی به رسیور\n\n"
+                f"📱 شماره انتخاب‌شده: `{acc.get('phone')}`\n"
+                f"🌍 کشور: {acc.get('country', 'UNKNOWN')}\n"
+                "برای دریافت کد یا خروج فقط از همین نشست از دکمه‌های زیر استفاده کنید."
+            )
+        else:
+            msg = "📤 تحویل دستی به رسیور\n\nهیچ اکانت تحویل‌نشده‌ای در صف یافت نشد."
+        await update.message.reply_text(msg, reply_markup=get_manual_handoff_keyboard())
+        return
+
+    if state == "MENU_MANUAL_HANDOFF" or text in (
+        "📱 دریافت شماره بعدی",
+        "🔑 دریافت کد",
+        "🚪 خروج از اکانت (فقط همین نشست)",
+        "✅ ثبت تحویل دستی شد",
+    ):
+        if text == "📱 دریافت شماره بعدی":
+            acc = get_next_undelivered_account()
+            if not acc:
+                await update.message.reply_text("هیچ اکانت تحویل‌نشده‌ای باقی نمانده است.", reply_markup=get_manual_handoff_keyboard())
+                return
+            phone = str(acc.get("phone", ""))
+            admin_selected_phone[uid] = phone
+            await update.message.reply_text(
+                f"📱 شماره برای ارسال به رسیور:\n{phone}\n🌍 کشور: {acc.get('country', 'UNKNOWN')}",
+                reply_markup=get_manual_handoff_keyboard(),
+            )
+            return
+        if text == "🔑 دریافت کد":
+            phone = admin_selected_phone.get(uid, "")
+            if not phone:
+                acc = get_next_undelivered_account()
+                phone = str(acc.get("phone", "")) if acc else ""
+                if phone:
+                    admin_selected_phone[uid] = phone
+            if not phone:
+                await update.message.reply_text("ابتدا «📱 دریافت شماره بعدی» را بزنید.", reply_markup=get_manual_handoff_keyboard())
+                return
+            res = await fetch_latest_login_code(phone)
+            if res.get("ok"):
+                await update.message.reply_text(
+                    f"🔑 کد ورود برای {phone}:\n`{res.get('code')}`",
+                    reply_markup=get_manual_handoff_keyboard(),
+                )
+            else:
+                await update.message.reply_text(
+                    f"⚠️ خطا در دریافت کد ({phone}): {res.get('error')}",
+                    reply_markup=get_manual_handoff_keyboard(),
+                )
+            return
+        if text == "🚪 خروج از اکانت (فقط همین نشست)":
+            phone = admin_selected_phone.get(uid, "")
+            if not phone:
+                await update.message.reply_text("ابتدا یک شماره انتخاب کنید.", reply_markup=get_manual_handoff_keyboard())
+                return
+            res = await logout_single_session(phone)
+            if res.get("ok"):
+                await update.message.reply_text(
+                    f"🚪 خروج فقط از همین نشست برای {phone} انجام شد (سایر نشست‌ها دست‌نخورده باقی ماندند).",
+                    reply_markup=get_manual_handoff_keyboard(),
+                )
+            else:
+                await update.message.reply_text(
+                    f"⚠️ خطا در خروج از نشست ({phone}): {res.get('error')}",
+                    reply_markup=get_manual_handoff_keyboard(),
+                )
+            return
+        if text == "✅ ثبت تحویل دستی شد":
+            phone = admin_selected_phone.get(uid, "")
+            if not phone:
+                await update.message.reply_text("ابتدا یک شماره انتخاب کنید.", reply_markup=get_manual_handoff_keyboard())
+                return
+            ok = mark_account_manual_handoff(phone, delivered=True)
+            msg = f"✅ تحویل دستی {phone} ثبت شد." if ok else "⚠️ اکانت یافت نشد."
+            await update.message.reply_text(msg, reply_markup=get_manual_handoff_keyboard())
+            return
+
+    # Receiver API menu
+    if text == "API رسیور 🔗":
+        admin_states[uid] = "MENU_RECEIVER_API"
+        await update.message.reply_text(
+            _format_receiver_api_text(cfg),
+            reply_markup=get_receiver_api_keyboard(bool(cfg.get("receiver_api_enabled", False))),
+        )
+        return
+
+    if state == "MENU_RECEIVER_API" or text in ("فعال", "✅ فعال", "غیرفعال", "❌ غیرفعال", "🔗 تنظیم API رسیور", "🔑 تنظیم کلید API رسیور", "📋 وضعیت API رسیور"):
+        if text in ("فعال", "✅ فعال"):
+            cfg["receiver_api_enabled"] = True
+            save_config(cfg)
+            await update.message.reply_text(
+                "✅ اتصال مستقیم به API رسیور فعال شد.\n📁 فایل سشن اکانت‌ها هم‌چنان همیشه برای ادمین ارسال می‌شود.",
+                reply_markup=get_receiver_api_keyboard(True),
+            )
+            return
+        if text in ("غیرفعال", "❌ غیرفعال"):
+            cfg["receiver_api_enabled"] = False
+            save_config(cfg)
+            await update.message.reply_text(
+                "❌ اتصال مستقیم به API رسیور غیرفعال شد.\n📁 فایل سشن اکانت‌ها هم‌چنان همیشه برای ادمین ارسال می‌شود.",
+                reply_markup=get_receiver_api_keyboard(False),
+            )
+            return
+        if text == "🔗 تنظیم API رسیور":
+            admin_states[uid] = "SET_RECEIVER_API_URL"
+            await update.message.reply_text("آدرس کامل API رسیور را بفرستید (مثلاً https://receiver.example.com/deliver):")
+            return
+        if text == "🔑 تنظیم کلید API رسیور":
+            admin_states[uid] = "SET_RECEIVER_API_KEY"
+            await update.message.reply_text("کلید یا Secret مربوط به API رسیور را بفرستید:")
+            return
+        if text == "📋 وضعیت API رسیور":
+            await update.message.reply_text(
+                _format_receiver_api_text(cfg),
+                reply_markup=get_receiver_api_keyboard(bool(cfg.get("receiver_api_enabled", False))),
+            )
+            return
+
     if text == "🚀 ساخت اکانت":
         status_txt = "فعال ✅" if cfg.get("active", True) else "متوقف ⏹"
         await update.message.reply_text(
@@ -570,13 +731,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚙️ منوی تنظیمات:", reply_markup=get_settings_keyboard())
         return
 
-    # ==================== CREATION CONTROLS ====================
     if text == "▶️ شروع":
         cfg["active"] = True
         cfg["worker_autostart"] = True
         save_config(cfg)
         await update.message.reply_text(
-            "▶️ ساخت اکانت و Worker خودکار فعال شدند (بدون تنظیم 2FA در این ربات؛ تحویل به ربات رسیور). در صورت نبود پروکسی، از پروکسی‌های ثبت‌شده استفاده می‌شود.",
+            "▶️ ساخت اکانت و Worker خودکار فعال شدند. در صورت فعال بودن API رسیور مستقیم به آن ارسال می‌شود و در هر صورت فایل سشن برای ادمین ارسال می‌گردد.",
             reply_markup=get_creation_keyboard(),
         )
         return
@@ -591,7 +751,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # ==================== ACCOUNT MANAGEMENT ====================
     if text == "📋 لیست اکانت‌ها":
         accs = list_accounts_filtered("all")
         if not accs:
@@ -616,30 +775,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"🛡️ آنتی لاگین: {status}", reply_markup=get_account_settings_keyboard())
         return
 
-    if text == "📝 تنظیم رمز دو مرحله‌ای":
-        admin_states[uid] = "SET_2FA_PASSWORD"
-        await update.message.reply_text("رمز دو مرحله‌ای جدید را ارسال کنید:")
-        return
-
-    if text == "🗑️ حذف رمز دو مرحله‌ای":
-        cfg["password_2fa"] = ""
-        cfg["use_2fa"] = False
-        save_config(cfg)
-        await update.message.reply_text("🗑️ رمز دو مرحله‌ای حذف شد.", reply_markup=get_account_settings_keyboard())
-        return
-
-    if text == "👁️ نمایش رمز دو مرحله‌ای":
-        pwd = str(cfg.get("password_2fa") or "").strip()
-        msg = f"🔐 رمز دو مرحله‌ای فعلی: {pwd}" if pwd else "رمزی تنظیم نشده است."
-        await update.message.reply_text(msg, reply_markup=get_account_settings_keyboard())
-        return
-
-    # ==================== NEW: PHONE STATS ====================
     if text == "📊 آمار شماره":
         await update.message.reply_text(_format_phone_stats_table()[:3900], reply_markup=get_settings_keyboard())
         return
 
-    # ==================== NEW: EXPORT NUMBERS ====================
     if text == "📤 خروجی شماره":
         admin_states[uid] = "MENU_EXPORT_NUMBERS"
         await update.message.reply_text(
@@ -648,7 +787,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # ==================== NEW: DELETE NUMBERS ====================
     if text == "🗑️ حذف":
         admin_states[uid] = "MENU_DELETE_NUMBERS"
         await update.message.reply_text(
@@ -659,7 +797,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Sub-actions for Export Numbers
     if state == "MENU_EXPORT_NUMBERS" and text in ("کد گرفته", "کد نگرفته", "دریافت نشده"):
         mapping = {
             "کد گرفته": ("with_code", "کد گرفته"),
@@ -683,7 +820,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Sub-actions for Delete Numbers
     if state == "MENU_DELETE_NUMBERS" and text in ("همه", "کد گرفته"):
         if text == "همه":
             deleted, _ = delete_accounts_by_filter("all")
@@ -705,7 +841,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-    # ==================== OTHER SETTINGS SUBMENUS ====================
     if text == "📁 ارسال فایل شماره‌ها":
         admin_states[uid] = "WAIT_PHONES"
         await update.message.reply_text(
@@ -741,23 +876,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    if text == "رمز دو مرحله‌ای 🔐":
-        status = "فعال ✅" if cfg.get("use_2fa") else "غیرفعال ❌"
-        await update.message.reply_text(f"🔐 وضعیت رمز دو مرحله‌ای: {status}", reply_markup=get_tfa_menu_keyboard())
-        return
-
-    if text == "فعال ✅":
-        cfg["use_2fa"] = True
-        save_config(cfg)
-        await update.message.reply_text("🔐 رمز دو مرحله‌ای فعال شد.", reply_markup=get_tfa_menu_keyboard())
-        return
-
-    if text == "غیر فعال ❌":
-        cfg["use_2fa"] = False
-        save_config(cfg)
-        await update.message.reply_text("🔐 رمز دو مرحله‌ای غیرفعال شد.", reply_markup=get_tfa_menu_keyboard())
-        return
-
     if text == "تحویل اکانت 📦":
         mode = get_delivery_mode(cfg)
         await update.message.reply_text(
@@ -789,7 +907,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(_format_bridge_status_text(cfg), reply_markup=get_settings_keyboard())
         return
 
-    # Email server selection
     srv_triggers = [
         (("1️⃣ Venus Server 1", "✅ Venus Server 1"), "1"),
         (("2️⃣ Venus Server 2", "✅ Venus Server 2"), "2"),
@@ -834,7 +951,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(msg, reply_markup=get_proxy_menu_keyboard())
         return
 
-    # Logs & debugging
     if text == "لاگ و عیب‌یابی 📋":
         errs = get_recent_errors(10)
         body = "\n".join(f"• {e}" for e in errs) if errs else "هیچ خطای جدیدی ثبت نشده است."
@@ -872,7 +988,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Workers
     if text == "مدیریت Workerها ⚙️":
         await update.message.reply_text(_format_worker_status_text(), reply_markup=get_workers_menu_keyboard())
         return
@@ -901,7 +1016,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🔄 ریستارت منطقی Worker انجام شد (Stop → Start).", reply_markup=get_workers_menu_keyboard())
         return
 
-    # Backup
     if text == "بکاپ و خروجی 💾":
         st = get_worker_status_summary()
         await update.message.reply_text(
@@ -964,7 +1078,7 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    logger.info("Controller Bot v7 started (3+Settings main menu, real stats/export/delete+recycle).")
+    logger.info("Controller Bot v9 started (Manual handoff + single-session logout + receiver API).")
     app.run_polling(drop_pending_updates=True)
 
 

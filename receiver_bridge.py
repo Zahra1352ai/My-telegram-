@@ -278,7 +278,6 @@ def record_worker_error(msg: str, limit: int = 25) -> None:
         kv_set("worker_errors", errs[-limit:])
 
 
-# === V6 Helpers: Worker Status, Logs & Snapshots ===
 def clear_worker_errors() -> None:
     kv_set("worker_errors", [])
 

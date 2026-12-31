@@ -33,10 +33,6 @@ def build_delivery_artifacts(
     mode: Optional[str] = None,
     prefix: str = "accounts",
 ) -> List[Tuple[str, bytes, str]]:
-    """
-    Returns a list of (filename, content_bytes, caption) for admin delivery.
-    Default mode is 'session' (.session files).
-    """
     resolved_mode = normalize_delivery_mode(mode or get_delivery_mode())
     if not accounts:
         empty_name = f"{prefix}_empty.txt"
@@ -81,7 +77,6 @@ def build_delivery_artifacts(
             zf.writestr("metadata.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
         return [(f"{prefix}_sessions.zip", buf.getvalue(), f"🗜️ Zip ({len(accounts)} اکانت)")]
 
-    # jsonl mode
     lines = []
     for acc in accounts:
         lines.append(json.dumps({
@@ -100,8 +95,33 @@ def get_account_with_session(phone: str) -> Optional[Dict[str, Any]]:
     if not isinstance(rec, dict):
         return None
     out = dict(rec)
+    out["phone"] = str(phone).strip()
     out["string_session_plain"] = decrypt_session(rec.get("string_session", ""))
     return out
+
+
+def get_next_undelivered_account() -> Optional[Dict[str, Any]]:
+    items = list_accounts_filtered("undelivered")
+    return items[0] if items else None
+
+
+def mark_account_manual_handoff(phone: str, code_note: str = "", delivered: bool = True) -> bool:
+    phone = str(phone).strip()
+    accounts = kv_get("accounts_pool", {})
+    if not isinstance(accounts, dict) or phone not in accounts:
+        return False
+    rec = accounts[phone]
+    if not isinstance(rec, dict):
+        return False
+    rec["delivered"] = bool(delivered)
+    if code_note:
+        rec["code_received"] = True
+        meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+        meta["manual_code"] = code_note
+        rec["meta"] = meta
+    accounts[phone] = rec
+    kv_set("accounts_pool", accounts)
+    return True
 
 
 def delete_account_and_metadata(phone: str) -> bool:
@@ -148,10 +168,6 @@ def list_accounts_filtered(mode: str = "all") -> List[Dict[str, Any]]:
 
 
 def get_phone_stats_by_country() -> Dict[str, Dict[str, int]]:
-    """
-    Aggregates real statistics per country from accounts_pool,
-    accounts_by_country, and pending_phones_queue.
-    """
     accounts = kv_get("accounts_pool", {})
     if not isinstance(accounts, dict):
         accounts = {}
@@ -217,11 +233,6 @@ def get_phone_stats_by_country() -> Dict[str, Dict[str, int]]:
 
 
 def export_phones_txt_by_status(status: str) -> Tuple[str, bytes, int]:
-    """
-    Exports phone numbers as a plain .txt file (one phone per line),
-    matching the format uploaded by the user.
-    status: 'with_code', 'no_code', 'undelivered'
-    """
     items = list_accounts_filtered(status)
     phones = [str(it.get("phone", "")).strip() for it in items if str(it.get("phone", "")).strip()]
 
@@ -240,13 +251,6 @@ def export_phones_txt_by_status(status: str) -> Tuple[str, bytes, int]:
 
 
 def delete_accounts_by_filter(mode: str = "all") -> Tuple[int, int]:
-    """
-    Deletes accounts according to mode:
-      - 'all': clears accounts_pool, accounts_by_country, and pending_phones_queue.
-      - 'with_code': deletes all code_received==True accounts from pool & country index,
-        and recycles code_received==False numbers back into pending_phones_queue.
-    Returns (deleted_count, recycled_count).
-    """
     accounts = kv_get("accounts_pool", {})
     if not isinstance(accounts, dict):
         accounts = {}
@@ -285,7 +289,6 @@ def delete_accounts_by_filter(mode: str = "all") -> Tuple[int, int]:
                 new_by_country[c] = kept
         kv_set("accounts_by_country", new_by_country)
 
-    # Recycle code_received == False numbers back into pending_phones_queue (avoiding duplicates)
     existing_queue = kv_get("pending_phones_queue", [])
     if not isinstance(existing_queue, list):
         existing_queue = []
