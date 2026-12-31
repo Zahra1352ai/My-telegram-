@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 import os
 import io
-import base64
+import json
+import datetime
 import logging
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -16,12 +17,18 @@ from telegram.ext import (
 )
 from telegram.request import HTTPXRequest
 
-from receiver_bridge import init_db, kv_get, kv_set, decrypt_session
+from receiver_bridge import (
+    init_db, kv_get, kv_set,
+    enqueue_phones, get_queue_count, clear_phone_queue, get_recent_errors,
+    clear_worker_errors, get_db_snapshot, get_worker_status_summary,
+)
 from bot_patch_helpers import (
     list_accounts_filtered,
     delete_accounts_by_filter,
     get_delivery_mode,
     build_delivery_artifacts,
+    get_phone_stats_by_country,
+    export_phones_txt_by_status,
 )
 
 logging.basicConfig(
@@ -45,6 +52,7 @@ admin_states: Dict[int, str] = {}
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "active": True,
+    "worker_autostart": True,
     "country": "USA",
     "use_2fa": False,
     "password_2fa": "",
@@ -90,11 +98,6 @@ def save_proxies_list(plist: List[str]) -> None:
     kv_set("proxies_list", [str(p).strip() for p in plist if str(p).strip()])
 
 
-def get_avatars_list() -> List[Dict[str, Any]]:
-    av = kv_get("avatars_list", [])
-    return av if isinstance(av, list) else []
-
-
 class KeepAliveHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -118,11 +121,44 @@ def start_keep_alive() -> None:
     threading.Thread(target=_run, daemon=True).start()
 
 
-def get_main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
+def _is_admin(user_id: int) -> bool:
+    return int(user_id) == int(ADMIN_ID)
+
+
+async def _deny_non_admin(update: Update) -> bool:
+    user = update.effective_user
+    uid = user.id if user else 0
+    if _is_admin(uid):
+        return False
+    logger.warning("Unauthorized access attempt to controller_bot by user_id=%s", uid)
+    if update.message:
+        await update.message.reply_text("⛔ دسترسی غیرمجاز است. این ربات فقط برای ادمین قابل استفاده است.")
+    elif update.callback_query:
+        await update.callback_query.answer("⛔ دسترسی غیرمجاز است.", show_alert=True)
+    return True
+
+
+# ==================== KEYBOARDS ====================
+
+def get_main_keyboard() -> ReplyKeyboardMarkup:
+    """Main menu matching the exact 3-item + Settings layout."""
     return ReplyKeyboardMarkup([
         ["🚀 ساخت اکانت", "🛠 مدیریت اکانت ها"],
         ["📊 آمار اکانت ها"],
         ["⚙️ تنظیمات"],
+    ], resize_keyboard=True)
+
+
+def get_settings_keyboard() -> ReplyKeyboardMarkup:
+    """All other menus consolidated inside Settings."""
+    return ReplyKeyboardMarkup([
+        ["📁 ارسال فایل شماره‌ها", "🌍 تغییر کشور"],
+        ["پروکسی 🌐", "ایمیل 📧"],
+        ["تحویل اکانت 📦", "📊 آمار شماره"],
+        ["📤 خروجی شماره", "🗑️ حذف"],
+        ["لاگ و عیب‌یابی 📋", "مدیریت Workerها ⚙️"],
+        ["بکاپ و خروجی 💾", "وضعیت پل 🔌"],
+        ["🔙 بازگشت به منوی اصلی"],
     ], resize_keyboard=True)
 
 
@@ -140,45 +176,24 @@ def get_management_keyboard() -> ReplyKeyboardMarkup:
     ], resize_keyboard=True)
 
 
-def get_logout_choice_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup([
-        ["همه 🗑️", "شماره 📱"],
-        ["🔙 بازگشت به مدیریت اکانت ها"],
-    ], resize_keyboard=True)
-
-
-def get_target_selection_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup([
-        ["همه 🗑️", "شماره 📱"],
-        ["🔙 بازگشت به تنظیمات اکانت"],
-    ], resize_keyboard=True)
-
-
-def get_anti_login_menu_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup([
-        ["فعال ✅", "غیر فعال ❌"],
-        ["🔙 بازگشت به تنظیمات اکانت"],
-    ], resize_keyboard=True)
-
-
 def get_account_settings_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup([
-        ["خروج از حساب ها ❌", "🛡️ آنتی لاگین"],
-        ["📝 تنظیم رمز دو مرحله‌ای", "🔐 رمز دو مرحله‌ای"],
-        ["🗑️ حذف رمز دو مرحله‌ای", "👁️ نمایش رمز دو مرحله‌ای"],
-        ["🔎 بررسی حساب ها"],
+        ["🛡️ آنتی لاگین"],
         ["🔙 بازگشت به مدیریت اکانت ها"],
     ], resize_keyboard=True)
 
 
-def get_settings_keyboard() -> ReplyKeyboardMarkup:
+def get_phones_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup([
-        ["📁 ارسال فایل شماره‌ها", "🌍 تغییر کشور"],
-        ["پروکسی 🌐", "ایمیل 📧"],
-        ["عکس‌ها 🖼️", "رمز دو مرحله‌ای 🔐"],
-        ["حذف 🗑️", "خروجی 📥"],
-        ["تحویل اکانت 📦", "آمار 📊"],
-        ["🔙 بازگشت به منوی اصلی"],
+        ["🧹 پاک‌سازی صف", "🔙 بازگشت به تنظیمات"],
+    ], resize_keyboard=True)
+
+
+def get_country_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup([
+        ["USA", "UK", "DE", "CA"],
+        ["IR", "RU", "ID", "BR"],
+        ["🔙 بازگشت به تنظیمات"],
     ], resize_keyboard=True)
 
 
@@ -206,13 +221,6 @@ def get_email_menu_keyboard(current_server: str = "meowmail") -> ReplyKeyboardMa
     ], resize_keyboard=True)
 
 
-def get_photos_menu_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup([
-        ["ارسال عکس 🖼️", "حذف عکس‌ها ❌"],
-        ["🔙 بازگشت به تنظیمات"],
-    ], resize_keyboard=True)
-
-
 def get_tfa_menu_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup([
         ["فعال ✅", "غیر فعال ❌"],
@@ -222,15 +230,15 @@ def get_tfa_menu_keyboard() -> ReplyKeyboardMarkup:
 
 def get_delete_menu_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup([
-        ["همه 🗑️", "کد گرفته ها 📄"],
+        ["همه", "کد گرفته"],
         ["🔙 بازگشت به تنظیمات"],
     ], resize_keyboard=True)
 
 
 def get_export_menu_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup([
-        ["دریافتی ها ✅", "دریافت نشده ها 🆓"],
-        ["کد نگرفته ها ⏳", "🔙 بازگشت به تنظیمات"],
+        ["کد گرفته", "کد نگرفته"],
+        ["دریافت نشده", "🔙 بازگشت به تنظیمات"],
     ], resize_keyboard=True)
 
 
@@ -245,18 +253,80 @@ def get_delivery_menu_keyboard(current_mode: str = "session") -> ReplyKeyboardMa
     ], resize_keyboard=True)
 
 
-def _country_inline_keyboard(prefix: str) -> InlineKeyboardMarkup:
-    by_country = kv_get("accounts_by_country", {})
-    if not isinstance(by_country, dict) or not by_country:
-        return InlineKeyboardMarkup([[InlineKeyboardButton("Empty", callback_data="noop")]])
-    buttons = []
-    for country, phones in sorted(by_country.items()):
-        count = len(phones) if isinstance(phones, list) else 0
-        if count > 0:
-            buttons.append([InlineKeyboardButton(f"{country} ({count})", callback_data=f"{prefix}:{country}")])
-    if not buttons:
-        buttons.append([InlineKeyboardButton("Empty", callback_data="noop")])
-    return InlineKeyboardMarkup(buttons)
+def get_logs_menu_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup([
+        ["📜 نمایش آخرین خطاها", "🧹 پاک‌سازی لاگ خطاها"],
+        ["🩺 بررسی سلامت (Health Check)", "📥 دانلود لاگ JSON"],
+        ["🔙 بازگشت به تنظیمات"],
+    ], resize_keyboard=True)
+
+
+def get_workers_menu_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup([
+        ["📊 وضعیت زنده Worker", "▶️ فعال‌سازی Worker"],
+        ["⏹ توقف امن Worker", "🔄 ریستارت منطقی Worker"],
+        ["🔙 بازگشت به تنظیمات"],
+    ], resize_keyboard=True)
+
+
+def get_backup_menu_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup([
+        ["💾 دریافت بکاپ کامل (JSON)", "📤 خروجی صف شماره‌ها (TXT)"],
+        ["📊 آمار دیتابیس", "🔙 بازگشت به تنظیمات"],
+    ], resize_keyboard=True)
+
+
+# ==================== FORMATTERS ====================
+
+def _format_phone_stats_table() -> str:
+    stats = get_phone_stats_by_country()
+    if not stats:
+        return "📊 آمار شماره‌ها\n\nهنوز هیچ شماره‌ای برای هیچ کشوری ثبت نشده است."
+
+    lines = [
+        "📊 جدول کامل آمار شماره‌ها به تفکیک کشور",
+        "",
+        "کشور | کل | کدگرفته | کدنگرفته | دریافت‌نشده | صف",
+        "--------------------------------------------------",
+    ]
+    t_total = t_with = t_no = t_undel = t_del = t_q = 0
+    for country, st in stats.items():
+        lines.append(
+            f"{country:<5} | {st['total']:<3} | {st['with_code']:<7} | "
+            f"{st['no_code']:<8} | {st['undelivered']:<10} | {st['queued']}"
+        )
+        t_total += st["total"]
+        t_with += st["with_code"]
+        t_no += st["no_code"]
+        t_undel += st["undelivered"]
+        t_del += st["delivered"]
+        t_q += st["queued"]
+
+    lines.append("--------------------------------------------------")
+    lines.append(f"جمع  | {t_total:<3} | {t_with:<7} | {t_no:<8} | {t_undel:<10} | {t_q}")
+    lines.append("")
+    lines.append(f"✅ دریافت‌شده (تحویل‌شده): {t_del}")
+    return "\n".join(lines)
+
+
+def _format_accounts_stats_text() -> str:
+    st = get_worker_status_summary()
+    all_acc = list_accounts_filtered("all")
+    with_code = sum(1 for a in all_acc if a.get("code_received"))
+    no_code = len(all_acc) - with_code
+    delivered = sum(1 for a in all_acc if a.get("delivered"))
+    undelivered = len(all_acc) - delivered
+    return "\n".join([
+        "📊 آمار اکانت‌ها",
+        "",
+        f"👤 کل اکانت‌های ثبت‌شده: {len(all_acc)}",
+        f"✅ کد گرفته: {with_code}",
+        f"⏳ کد نگرفته: {no_code}",
+        f"📦 تحویل‌شده: {delivered}",
+        f"🆓 تحویل‌نشده: {undelivered}",
+        f"📥 شماره‌های در صف: {st['queue_count']}",
+        f"🌍 کشور فعال: {st['country']}",
+    ])
 
 
 def _format_email_settings_text(cfg: Dict[str, Any]) -> str:
@@ -268,593 +338,633 @@ def _format_email_settings_text(cfg: Dict[str, Any]) -> str:
     else:
         server_display = f"Venus Server {srv}"
     e_price = float((cfg.get("prices") or {}).get("MailTM", 0.01))
-    vm_key = str(cfg.get("meowmail_api_key") or DEFAULT_MEOWMAIL_API_KEY or "").strip()
+    vm_key = bool(str(cfg.get("meowmail_api_key") or DEFAULT_MEOWMAIL_API_KEY or "").strip())
     vm_dom = str(cfg.get("meowmail_domain") or "").strip() or "meowmail.in"
-    cm_key = str(cfg.get("catchmail_api_key") or DEFAULT_CATCHMAIL_API_KEY or "").strip()
+    cm_key = bool(str(cfg.get("catchmail_api_key") or DEFAULT_CATCHMAIL_API_KEY or "").strip())
     cm_dom = str(cfg.get("catchmail_domain") or "").strip() or "catchmail.io"
-    venus_key = str(cfg.get("email_token") or DEFAULT_VENUS_API_KEY or "").strip()
+    venus_key = bool(str(cfg.get("email_token") or DEFAULT_VENUS_API_KEY or "").strip())
     venus_url = str(cfg.get("email_api_url") or DEFAULT_VENUS_BASE_URL or "").strip()
-    return (
-        "📧 **تنظیمات سرور ایمیل**\n\n"
-        f"🟢 **سرور فعال:** `{server_display}`\n"
-        f"💵 **قیمت ایمیل:** `${e_price:.3f} USD`\n"
-        f"🔑 **Venus API Key:** `{'Configured' if venus_key else 'Not Set'}`\n"
-        f"🔗 **Venus API URL:** `{venus_url}`\n"
-        f"🔑 **MeowMail API Key:** `{'Configured' if vm_key else 'Not Set'}`\n"
-        f"🌐 **MeowMail Domain:** `{vm_dom}`\n"
-        f"🔑 **Catchmail API Key:** `{'Configured' if cm_key else 'Not Set'}`\n"
-        f"🌐 **Catchmail Domain:** `{cm_dom}`\n\n"
-        "سرور مورد نظر را انتخاب کنید:"
-    )
+    return "\n".join([
+        "📧 تنظیمات سرور ایمیل",
+        "",
+        f"🟢 سرور فعال: {server_display}",
+        f"💵 قیمت ایمیل: ${e_price:.3f} USD",
+        f"🔑 Venus API Key: {'Configured' if venus_key else 'Not Set'}",
+        f"🔗 Venus API URL: {venus_url}",
+        f"🔑 MeowMail API Key: {'Configured' if vm_key else 'Not Set'}",
+        f"🌐 MeowMail Domain: {vm_dom}",
+        f"🔑 Catchmail API Key: {'Configured' if cm_key else 'Not Set'}",
+        f"🌐 Catchmail Domain: {cm_dom}",
+    ])
 
 
 def _format_proxy_settings_text(cfg: Dict[str, Any]) -> str:
     plist = get_proxies_list()
-    p_tok = str(cfg.get("proxy_token") or "").strip()
+    p_tok = bool(str(cfg.get("proxy_token") or "").strip())
     p_url = str(cfg.get("proxy_api_url") or "").strip()
-    return (
-        "🌐 **مدیریت پروکسی**\n\n"
-        f"📦 **تعداد پروکسی‌ها:** `{len(plist)}`\n"
-        f"🔑 **Proxy Token:** `{'Configured' if p_tok else 'Not Set'}`\n"
-        f"⚡ **Proxy API URL:** `{p_url or 'Not Set'}`"
-    )
+    return "\n".join([
+        "🌐 مدیریت پروکسی (اجباری برای ضد فریز)",
+        "",
+        f"📦 تعداد پروکسی‌ها: {len(plist)}",
+        f"🔑 Proxy Token: {'Configured' if p_tok else 'Not Set'}",
+        f"⚡ Proxy API URL: {p_url or 'Not Set'}",
+    ])
 
+
+def _format_bridge_status_text(cfg: Dict[str, Any]) -> str:
+    active = bool(cfg.get("active", True))
+    country = str(cfg.get("country", "USA"))
+    srv = str(cfg.get("email_server", "meowmail"))
+    plist = get_proxies_list()
+    q_cnt = get_queue_count()
+    errs = get_recent_errors(5)
+    vm_key = bool(str(cfg.get("meowmail_api_key") or DEFAULT_MEOWMAIL_API_KEY or "").strip())
+    cm_key = bool(str(cfg.get("catchmail_api_key") or DEFAULT_CATCHMAIL_API_KEY or "").strip())
+    venus_key = bool(str(cfg.get("email_token") or DEFAULT_VENUS_API_KEY or "").strip())
+    err_block = "\n".join(f"• {e}" for e in errs) if errs else "• خطای اخیر ثبت نشده است."
+    return "\n".join([
+        "🔌 وضعیت پل و کنترل",
+        "",
+        f"🚦 وضعیت ساخت اکانت: {'فعال (Running)' if active else 'متوقف (Stopped)'}",
+        f"🌍 کشور مقصد: {country}",
+        f"📥 شماره‌های مانده در صف: {q_cnt}",
+        f"📧 سرور ایمیل فعال: {srv}",
+        f"🌐 تعداد پروکسی‌ها: {len(plist)}",
+        f"🔐 کلیدها: Venus={venus_key} | MeowMail={vm_key} | Catchmail={cm_key}",
+        "",
+        "⚠️ خطاهای اخیر:",
+        err_block,
+    ])
+
+
+def _format_health_check_text(cfg: Dict[str, Any]) -> str:
+    st = get_worker_status_summary()
+    plist = get_proxies_list()
+    srv = str(cfg.get("email_server", "meowmail"))
+    db_ok = os.path.exists(os.getenv("DB_PATH", "bot_database.db"))
+    return "\n".join([
+        "🩺 نتیجه بررسی سلامت (Health Check)",
+        "",
+        f"🗄 وضعیت فایل دیتابیس: {'موجود و سالم ✅' if db_ok else 'یافت نشد ⚠️'}",
+        f"🚦 وضعیت ساخت اکانت: {'فعال ✅' if st['active'] else 'متوقف ⏹'}",
+        f"⚙️ وضعیت Worker Autostart: {'فعال ✅' if st['worker_autostart'] else 'غیرفعال ⏹'}",
+        f"📥 صف شماره‌ها: {st['queue_count']}",
+        f"👤 اکانت‌های ثبت‌شده: {st['accounts_count']}",
+        f"⚠️ خطاهای ثبت‌شده: {st['errors_count']}",
+        f"📧 سرور ایمیل فعال: {srv}",
+        f"🌐 تعداد پروکسی‌ها: {len(plist)}",
+        f"🌍 کشور مقصد: {st['country']}",
+    ])
+
+
+def _format_worker_status_text() -> str:
+    st = get_worker_status_summary()
+    errs = get_recent_errors(3)
+    err_block = "\n".join(f"• {e}" for e in errs) if errs else "• خطای فعالی ثبت نشده است."
+    return "\n".join([
+        "⚙️ وضعیت زنده Workerها",
+        "",
+        f"🚦 اجرای ساخت اکانت (active): {'بله ✅' if st['active'] else 'خیر ⏹'}",
+        f"🤖 اجرای خودکار (worker_autostart): {'بله ✅' if st['worker_autostart'] else 'خیر ⏹'}",
+        f"📥 شماره‌های منتظر در صف: {st['queue_count']}",
+        f"👤 کل اکانت‌های داخل استخر: {st['accounts_count']}",
+        f"🌍 کشور جاری: {st['country']}",
+        "",
+        "⚠️ آخرین خطاها:",
+        err_block,
+    ])
+
+
+# ==================== HANDLERS ====================
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    admin_states.pop(user.id, None)
-    await update.message.reply_text(
-        f"سلام {user.first_name}! به پنل کنترل و مدیریت خوش آمدید:",
-        reply_markup=get_main_keyboard(user.id),
-    )
+    if await _deny_non_admin(update):
+        return
+    admin_states.pop(update.effective_user.id, None)
+    await update.message.reply_text("پنل کنترل آماده است.", reply_markup=get_main_keyboard())
 
 
-async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    if user_id != ADMIN_ID:
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await _deny_non_admin(update):
         return
-    if admin_states.get(user_id) != "WAITING_AVATAR":
+    if not update.message or not update.message.document:
         return
-    photos = update.message.photo or []
-    if not photos:
-        return
-    photo = photos[-1]
-    raw_bytes = bytes(await (await photo.get_file()).download_as_bytearray())
-    avatars = get_avatars_list()
-    avatars.append({
-        "file_id": photo.file_id,
-        "b64": base64.b64encode(raw_bytes).decode("ascii"),
-    })
-    kv_set("avatars_list", avatars)
-    admin_states.pop(user_id, None)
+    cfg = get_config()
+    country = str(cfg.get("country", "USA"))
+    doc = update.message.document
+    raw = await doc.get_file()
+    data = await raw.download_as_bytearray()
+    text = bytes(data).decode("utf-8", errors="ignore")
+    phones = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    added = enqueue_phones(phones, country=country)
     await update.message.reply_text(
-        f"✅ عکس پروفایل ذخیره شد (تعداد کل عکس‌ها: {len(avatars)}).",
-        reply_markup=get_photos_menu_keyboard(),
+        f"✅ {added} شماره برای کشور {country} به صف اضافه شد. کل صف: {get_queue_count()}",
+        reply_markup=get_phones_keyboard(),
     )
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = (update.message.text or "").strip()
-    user_id = update.effective_user.id
-    state = admin_states.get(user_id)
+    if await _deny_non_admin(update):
+        return
+    if not update.message or not update.message.text:
+        return
+
+    uid = update.effective_user.id
+    text = update.message.text.strip()
     cfg = get_config()
+    state = admin_states.get(uid)
 
-    if text in ("🔙 بازگشت به منوی اصلی", "🔙 User Menu"):
-        admin_states.pop(user_id, None)
-        await update.message.reply_text("به منوی اصلی برگشتید:", reply_markup=get_main_keyboard(user_id))
+    # Navigation resets
+    if text == "🔙 بازگشت به منوی اصلی":
+        admin_states.pop(uid, None)
+        await update.message.reply_text("منوی اصلی کنترل:", reply_markup=get_main_keyboard())
         return
-
     if text == "🔙 بازگشت به تنظیمات":
-        admin_states.pop(user_id, None)
-        await update.message.reply_text("⚙️ منوی مدیریت و تنظیمات:", reply_markup=get_settings_keyboard())
+        admin_states.pop(uid, None)
+        await update.message.reply_text("⚙️ منوی تنظیمات:", reply_markup=get_settings_keyboard())
         return
-
     if text == "🔙 بازگشت به مدیریت اکانت ها":
-        admin_states.pop(user_id, None)
-        await update.message.reply_text("بخش مدیریت اکانت‌ها:", reply_markup=get_management_keyboard())
+        admin_states.pop(uid, None)
+        await update.message.reply_text("🛠 مدیریت اکانت‌ها:", reply_markup=get_management_keyboard())
         return
 
-    if text == "📊 آمار اکانت ها":
-        accounts = kv_get("accounts_pool", {})
-        by_country = kv_get("accounts_by_country", {})
-        proxies = get_proxies_list()
-        avatars = get_avatars_list()
-        pending_nums = kv_get("uploaded_numbers_lines", [])
-        lines = [
-            "📊 **آمار جامع سیستم:**",
-            f"• کل اکانت‌ها: `{len(accounts)}`",
-            f"• شماره‌های صف انتظار: `{len(pending_nums) if isinstance(pending_nums, list) else 0}`",
-            f"• تعداد کشورها: `{len(by_country)}`",
-            f"• پروکسی‌های ذخیره‌شده: `{len(proxies)}`",
-            f"• عکس‌های پروفایل: `{len(avatars)}`",
-            f"• نوع تحویل فعال: `{get_delivery_mode(cfg)}`",
-            f"• سرور ایمیل فعال: `{cfg.get('email_server')}`",
-            f"• وضعیت سیستم: `{'ONLINE 🟢' if cfg.get('active') else 'OFFLINE 🔴'}`",
-        ]
-        if by_country:
-            lines.append("\n🌍 تفکیک کشوری:")
-            for c, phones in sorted(by_country.items()):
-                lines.append(f"  - `{c}`: {len(phones) if isinstance(phones, list) else 0}")
-        await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+    # State-driven inputs
+    state_map = {
+        "SET_VENUS_KEY": ("email_token", "✅ Venus API Key ذخیره شد.", "email"),
+        "SET_VENUS_URL": ("email_api_url", "✅ Venus API URL ذخیره شد.", "email"),
+        "SET_MEOWMAIL_KEY": ("meowmail_api_key", "✅ MeowMail API Key ذخیره شد.", "email"),
+        "SET_MEOWMAIL_DOMAIN": ("meowmail_domain", "✅ MeowMail Domain ذخیره شد.", "email"),
+        "SET_CATCHMAIL_KEY": ("catchmail_api_key", "✅ Catchmail API Key ذخیره شد.", "email"),
+        "SET_CATCHMAIL_DOMAIN": ("catchmail_domain", "✅ Catchmail Domain ذخیره شد.", "email"),
+        "SET_PROXY_TOKEN": ("proxy_token", "✅ Proxy Token ذخیره شد.", "proxy"),
+        "SET_PROXY_URL": ("proxy_api_url", "✅ Proxy API URL ذخیره شد.", "proxy"),
+    }
+    if state in state_map:
+        field, msg, menu = state_map[state]
+        cfg[field] = text
+        save_config(cfg)
+        admin_states.pop(uid, None)
+        kb = get_email_menu_keyboard(cfg.get("email_server")) if menu == "email" else get_proxy_menu_keyboard()
+        await update.message.reply_text(msg, reply_markup=kb)
         return
 
-    if user_id != ADMIN_ID:
-        return
-
-    if text == "⚙️ Admin Panel":
-        admin_states.pop(user_id, None)
-        await update.message.reply_text("⚙️ پنل ادمین:", reply_markup=get_admin_keyboard())
-        return
-
-    if text == "🚀 ساخت اکانت":
-        status_text = "🟢 فعال" if cfg.get("active", True) else "🔴 متوقف"
+    if state == "WAIT_PHONES":
+        country = str(cfg.get("country", "USA"))
+        phones = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        added = enqueue_phones(phones, country=country)
+        admin_states.pop(uid, None)
         await update.message.reply_text(
-            f"بخش ساخت اکانت (وضعیت: {status_text}):",
+            f"✅ {added} شماره برای کشور {country} به صف اضافه شد. کل صف: {get_queue_count()}",
+            reply_markup=get_phones_keyboard(),
+        )
+        return
+
+    if state == "WAIT_COUNTRY":
+        cfg["country"] = text.upper()
+        save_config(cfg)
+        admin_states.pop(uid, None)
+        await update.message.reply_text(
+            f"🌍 کشور مقصد روی {cfg['country']} تنظیم شد.",
+            reply_markup=get_settings_keyboard(),
+        )
+        return
+
+    if state == "ADD_PROXY":
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        plist = get_proxies_list()
+        plist.extend(lines)
+        save_proxies_list(plist)
+        admin_states.pop(uid, None)
+        await update.message.reply_text(
+            f"✅ {len(lines)} پروکسی اضافه شد. کل: {len(get_proxies_list())}",
+            reply_markup=get_proxy_menu_keyboard(),
+        )
+        return
+
+    if state == "SET_2FA_PASSWORD":
+        cfg["password_2fa"] = text
+        cfg["use_2fa"] = True
+        save_config(cfg)
+        admin_states.pop(uid, None)
+        await update.message.reply_text("✅ رمز دو مرحله‌ای ذخیره و فعال شد.", reply_markup=get_account_settings_keyboard())
+        return
+
+    # ==================== MAIN MENU (3 + SETTINGS) ====================
+    if text == "🚀 ساخت اکانت":
+        status_txt = "فعال ✅" if cfg.get("active", True) else "متوقف ⏹"
+        await update.message.reply_text(
+            f"🚀 کنترل ساخت اکانت\nوضعیت فعلی: {status_txt}\nصف شماره‌ها: {get_queue_count()}",
             reply_markup=get_creation_keyboard(),
         )
         return
 
+    if text == "🛠 مدیریت اکانت ها":
+        await update.message.reply_text("🛠 بخش مدیریت اکانت‌ها:", reply_markup=get_management_keyboard())
+        return
+
+    if text == "📊 آمار اکانت ها":
+        await update.message.reply_text(_format_accounts_stats_text(), reply_markup=get_main_keyboard())
+        return
+
+    if text == "⚙️ تنظیمات":
+        await update.message.reply_text("⚙️ منوی تنظیمات:", reply_markup=get_settings_keyboard())
+        return
+
+    # ==================== CREATION CONTROLS ====================
     if text == "▶️ شروع":
         cfg["active"] = True
+        cfg["worker_autostart"] = True
         save_config(cfg)
-        await update.message.reply_text("▶️ وضعیت ساخت اکانت روی **فعال 🟢** تنظیم شد.", parse_mode="Markdown", reply_markup=get_creation_keyboard())
+        await update.message.reply_text(
+            "▶️ ساخت اکانت و Worker خودکار فعال شدند (بدون تنظیم 2FA در این ربات؛ تحویل به ربات رسیور). در صورت نبود پروکسی، از پروکسی‌های ثبت‌شده استفاده می‌شود.",
+            reply_markup=get_creation_keyboard(),
+        )
         return
 
     if text == "⏹ توقف":
         cfg["active"] = False
+        cfg["worker_autostart"] = False
         save_config(cfg)
-        await update.message.reply_text("⏹ وضعیت ساخت اکانت روی **متوقف 🔴** تنظیم شد.", parse_mode="Markdown", reply_markup=get_creation_keyboard())
+        await update.message.reply_text(
+            "⏹ ساخت اکانت متوقف شد (Worker در حالت آماده/توقف قرار گرفت).",
+            reply_markup=get_creation_keyboard(),
+        )
         return
 
-    if text == "🛠 مدیریت اکانت ها":
-        await update.message.reply_text("بخش مدیریت اکانت‌ها:", reply_markup=get_management_keyboard())
-        return
-
+    # ==================== ACCOUNT MANAGEMENT ====================
     if text == "📋 لیست اکانت‌ها":
-        accounts = kv_get("accounts_pool", {})
-        if not accounts:
-            await update.message.reply_text("❌ هیچ اکانتی ثبت نشده است.")
+        accs = list_accounts_filtered("all")
+        if not accs:
+            await update.message.reply_text("هیچ اکانتی ثبت نشده است.", reply_markup=get_management_keyboard())
             return
-        lines = [f"📋 **لیست اکانت‌ها ({len(accounts)}):**"]
-        for p in list(accounts.keys())[:40]:
-            lines.append(f"• `{p}`")
-        await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+        lines = [f"📋 تعداد کل اکانت‌ها: {len(accs)}", ""]
+        for idx, a in enumerate(accs[:40], 1):
+            st_c = "✅" if a.get("code_received") else "⏳"
+            st_d = "📦" if a.get("delivered") else "🆓"
+            lines.append(f"{idx}. {a.get('phone')} ({a.get('country')}) {st_c} {st_d}")
+        await update.message.reply_text("\n".join(lines)[:3900], reply_markup=get_management_keyboard())
         return
 
     if text == "⚙️ تنظیمات اکانت":
-        anti_status = "روشن 🟢" if cfg.get("anti_login", True) else "خاموش 🔴"
-        tfa_pass = cfg.get("password_2fa") or "تنظیم نشده"
-        await update.message.reply_text(
-            f"⚙️ **تنظیمات اکانت**\n• رمز دو مرحله‌ای: `{cfg.get('use_2fa', False)}`\n• رمز ثبت‌شده: `{tfa_pass}`\n• آنتی لاگین: {anti_status}",
-            parse_mode="Markdown",
-            reply_markup=get_account_settings_keyboard(),
-        )
+        await update.message.reply_text("⚙️ تنظیمات اکانت:", reply_markup=get_account_settings_keyboard())
         return
 
     if text == "🛡️ آنتی لاگین":
-        cfg["anti_login"] = not cfg.get("anti_login", True)
+        cfg["anti_login"] = not bool(cfg.get("anti_login", True))
         save_config(cfg)
-        await update.message.reply_text(
-            f"🛡️ آنتی لاگین: `{'روشن 🟢' if cfg['anti_login'] else 'خاموش 🔴'}`",
-            parse_mode="Markdown",
-            reply_markup=get_account_settings_keyboard(),
-        )
+        status = "فعال ✅" if cfg["anti_login"] else "غیرفعال ❌"
+        await update.message.reply_text(f"🛡️ آنتی لاگین: {status}", reply_markup=get_account_settings_keyboard())
         return
 
     if text == "📝 تنظیم رمز دو مرحله‌ای":
-        admin_states[user_id] = "WAITING_2FA_PASS"
-        await update.message.reply_text("رمز عبور جدید دو مرحله‌ای را ارسال کنید:")
-        return
-
-    if state == "WAITING_2FA_PASS":
-        cfg["password_2fa"] = text
-        cfg["use_2fa"] = True
-        save_config(cfg)
-        admin_states.pop(user_id, None)
-        await update.message.reply_text("✅ رمز دو مرحله‌ای ذخیره شد.", reply_markup=get_account_settings_keyboard())
+        admin_states[uid] = "SET_2FA_PASSWORD"
+        await update.message.reply_text("رمز دو مرحله‌ای جدید را ارسال کنید:")
         return
 
     if text == "🗑️ حذف رمز دو مرحله‌ای":
         cfg["password_2fa"] = ""
         cfg["use_2fa"] = False
         save_config(cfg)
-        await update.message.reply_text("✅ رمز دو مرحله‌ای حذف شد.", reply_markup=get_account_settings_keyboard())
+        await update.message.reply_text("🗑️ رمز دو مرحله‌ای حذف شد.", reply_markup=get_account_settings_keyboard())
         return
 
     if text == "👁️ نمایش رمز دو مرحله‌ای":
-        await update.message.reply_text(f"🔐 رمز دو مرحله‌ای فعلی: `{cfg.get('password_2fa') or 'تنظیم نشده'}`", parse_mode="Markdown")
+        pwd = str(cfg.get("password_2fa") or "").strip()
+        msg = f"🔐 رمز دو مرحله‌ای فعلی: {pwd}" if pwd else "رمزی تنظیم نشده است."
+        await update.message.reply_text(msg, reply_markup=get_account_settings_keyboard())
         return
 
-    if text == "⚙️ تنظیمات":
-        admin_states.pop(user_id, None)
-        await update.message.reply_text("⚙️ منوی مدیریت و تنظیمات:", reply_markup=get_settings_keyboard())
+    # ==================== NEW: PHONE STATS ====================
+    if text == "📊 آمار شماره":
+        await update.message.reply_text(_format_phone_stats_table()[:3900], reply_markup=get_settings_keyboard())
         return
 
+    # ==================== NEW: EXPORT NUMBERS ====================
+    if text == "📤 خروجی شماره":
+        admin_states[uid] = "MENU_EXPORT_NUMBERS"
+        await update.message.reply_text(
+            "📤 خروجی شماره\nیکی از دسته‌ها را انتخاب کنید تا فایل متنی (.txt) آن ارسال شود:",
+            reply_markup=get_export_menu_keyboard(),
+        )
+        return
+
+    # ==================== NEW: DELETE NUMBERS ====================
+    if text == "🗑️ حذف":
+        admin_states[uid] = "MENU_DELETE_NUMBERS"
+        await update.message.reply_text(
+            "🗑️ منوی حذف شماره‌ها\n"
+            "• «همه»: پاک‌سازی کامل همه شماره‌ها و صف\n"
+            "• «کد گرفته»: حذف شماره‌های کد گرفته و بازگرداندن شماره‌های کد نگرفته به چرخه اکانت‌سازی",
+            reply_markup=get_delete_menu_keyboard(),
+        )
+        return
+
+    # Sub-actions for Export Numbers
+    if state == "MENU_EXPORT_NUMBERS" and text in ("کد گرفته", "کد نگرفته", "دریافت نشده"):
+        mapping = {
+            "کد گرفته": ("with_code", "کد گرفته"),
+            "کد نگرفته": ("no_code", "کد نگرفته"),
+            "دریافت نشده": ("undelivered", "دریافت نشده"),
+        }
+        status_key, label = mapping[text]
+        fname, content, count = export_phones_txt_by_status(status_key)
+        if count == 0:
+            await update.message.reply_text(
+                f"هیچ شماره‌ای در دسته «{label}» یافت نشد.",
+                reply_markup=get_export_menu_keyboard(),
+            )
+            return
+        bio = io.BytesIO(content)
+        bio.name = fname
+        await update.message.reply_document(
+            document=bio,
+            caption=f"📤 فایل شماره‌های «{label}» ({count} شماره)",
+            reply_markup=get_export_menu_keyboard(),
+        )
+        return
+
+    # Sub-actions for Delete Numbers
+    if state == "MENU_DELETE_NUMBERS" and text in ("همه", "کد گرفته"):
+        if text == "همه":
+            deleted, _ = delete_accounts_by_filter("all")
+            admin_states.pop(uid, None)
+            await update.message.reply_text(
+                f"🗑️ همه شماره‌ها و صف پاک شدند. (تعداد اکانت‌های حذف‌شده: {deleted})",
+                reply_markup=get_settings_keyboard(),
+            )
+            return
+        if text == "کد گرفته":
+            deleted, recycled = delete_accounts_by_filter("with_code")
+            admin_states.pop(uid, None)
+            await update.message.reply_text(
+                f"✅ شماره‌های «کد گرفته» حذف شدند.\n"
+                f"🗑 حذف‌شده از سیستم: {deleted}\n"
+                f"♻️ شماره‌های کد نگرفته بازگردانده‌شده به چرخه اکانت‌سازی: {recycled}\n"
+                f"📥 کل صف فعلی: {get_queue_count()}",
+                reply_markup=get_settings_keyboard(),
+            )
+            return
+
+    # ==================== OTHER SETTINGS SUBMENUS ====================
     if text == "📁 ارسال فایل شماره‌ها":
-        admin_states[user_id] = "WAITING_NUMBERS_TXT"
-        await update.message.reply_text("فایل `numbers.txt` را ارسال کنید:")
+        admin_states[uid] = "WAIT_PHONES"
+        await update.message.reply_text(
+            f"فایل .txt شماره‌ها را بفرستید یا شماره‌ها را (هر خط یک شماره) ارسال کنید.\nصف فعلی: {get_queue_count()}",
+            reply_markup=get_phones_keyboard(),
+        )
+        return
+
+    if text == "🧹 پاک‌سازی صف":
+        clear_phone_queue()
+        await update.message.reply_text("🧹 صف شماره‌های ارسال‌نشده پاک شد.", reply_markup=get_phones_keyboard())
         return
 
     if text == "🌍 تغییر کشور":
-        admin_states[user_id] = "WAITING_COUNTRY"
-        await update.message.reply_text("نام کشور جدید را وارد کنید:")
-        return
-
-    if state == "WAITING_COUNTRY":
-        cfg["country"] = text.upper()
-        save_config(cfg)
-        admin_states.pop(user_id, None)
-        await update.message.reply_text(f"✅ کشور به `{cfg['country']}` تغییر یافت.", parse_mode="Markdown", reply_markup=get_settings_keyboard())
-        return
-
-    # پروکسی
-    if text == "پروکسی 🌐":
-        proxies = get_proxies_list()
+        admin_states[uid] = "WAIT_COUNTRY"
         await update.message.reply_text(
-            f"🌐 **منوی مدیریت پروکسی‌ها**\n• تعداد پروکسی‌ها: `{len(proxies)}`",
-            parse_mode="Markdown",
+            f"کشور فعلی: {cfg.get('country', 'USA')}. یکی از دکمه‌ها را بزنید یا کد کشور را بفرستید:",
+            reply_markup=get_country_keyboard(),
+        )
+        return
+
+    if text == "ایمیل 📧":
+        await update.message.reply_text(
+            _format_email_settings_text(cfg),
+            reply_markup=get_email_menu_keyboard(cfg.get("email_server")),
+        )
+        return
+
+    if text == "پروکسی 🌐":
+        await update.message.reply_text(
+            _format_proxy_settings_text(cfg),
             reply_markup=get_proxy_menu_keyboard(),
         )
         return
 
-    if text == "➕ Add Proxy":
-        admin_states[user_id] = "WAITING_PROXIES"
+    if text == "رمز دو مرحله‌ای 🔐":
+        status = "فعال ✅" if cfg.get("use_2fa") else "غیرفعال ❌"
+        await update.message.reply_text(f"🔐 وضعیت رمز دو مرحله‌ای: {status}", reply_markup=get_tfa_menu_keyboard())
+        return
+
+    if text == "فعال ✅":
+        cfg["use_2fa"] = True
+        save_config(cfg)
+        await update.message.reply_text("🔐 رمز دو مرحله‌ای فعال شد.", reply_markup=get_tfa_menu_keyboard())
+        return
+
+    if text == "غیر فعال ❌":
+        cfg["use_2fa"] = False
+        save_config(cfg)
+        await update.message.reply_text("🔐 رمز دو مرحله‌ای غیرفعال شد.", reply_markup=get_tfa_menu_keyboard())
+        return
+
+    if text == "تحویل اکانت 📦":
+        mode = get_delivery_mode(cfg)
         await update.message.reply_text(
-            "پروکسی‌ها را (هر خط یک پروکسی، مثلاً `socks5://user:pass@host:port`) ارسال کنید یا `clear` بفرستید:",
-            parse_mode="Markdown",
-            reply_markup=ReplyKeyboardMarkup([["🔙 بازگشت به تنظیمات"]], resize_keyboard=True),
+            f"📦 روش تحویل اکانت فعلی: {mode}",
+            reply_markup=get_delivery_menu_keyboard(mode),
         )
         return
 
-    if state == "WAITING_PROXIES":
-        if text.lower() == "clear":
-            save_proxies_list([])
-            admin_states.pop(user_id, None)
-            await update.message.reply_text("✅ همه پروکسی‌ها پاک شدند.", reply_markup=get_proxy_menu_keyboard())
+    if "سشن (Session)" in text:
+        cfg["delivery_mode"] = "session"
+        cfg["delivery_method"] = "سشن (Session) 📁"
+        save_config(cfg)
+        await update.message.reply_text("✅ روش تحویل روی Session تنظیم شد.", reply_markup=get_delivery_menu_keyboard("session"))
+        return
+    if "زیپ (Zip)" in text:
+        cfg["delivery_mode"] = "zip"
+        cfg["delivery_method"] = "زیپ (Zip) 🗜️"
+        save_config(cfg)
+        await update.message.reply_text("✅ روش تحویل روی Zip تنظیم شد.", reply_markup=get_delivery_menu_keyboard("zip"))
+        return
+    if "JSONL" in text:
+        cfg["delivery_mode"] = "jsonl"
+        cfg["delivery_method"] = "JSONL 📄"
+        save_config(cfg)
+        await update.message.reply_text("✅ روش تحویل روی JSONL تنظیم شد.", reply_markup=get_delivery_menu_keyboard("jsonl"))
+        return
+
+    if text == "وضعیت پل 🔌":
+        await update.message.reply_text(_format_bridge_status_text(cfg), reply_markup=get_settings_keyboard())
+        return
+
+    # Email server selection
+    srv_triggers = [
+        (("1️⃣ Venus Server 1", "✅ Venus Server 1"), "1"),
+        (("2️⃣ Venus Server 2", "✅ Venus Server 2"), "2"),
+        (("🐱 MeowMail Server", "✅ MeowMail Server"), "meowmail"),
+        (("📨 Catchmail.io Server", "✅ Catchmail.io Server"), "catchmail"),
+    ]
+    for prefixes, srv_val in srv_triggers:
+        if any(text.startswith(p) for p in prefixes):
+            cfg["email_server"] = srv_val
+            save_config(cfg)
+            await update.message.reply_text(
+                _format_email_settings_text(cfg),
+                reply_markup=get_email_menu_keyboard(srv_val),
+            )
             return
-        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        existing = get_proxies_list()
-        existing.extend(lines)
-        save_proxies_list(existing)
-        admin_states.pop(user_id, None)
-        await update.message.reply_text(f"✅ {len(lines)} پروکسی اضافه شد (مجموع: {len(existing)}).", reply_markup=get_proxy_menu_keyboard())
+
+    prompts = {
+        "🔑 Set Venus API Key": ("SET_VENUS_KEY", "Venus API Key را ارسال کنید:"),
+        "🔗 Set Venus API URL": ("SET_VENUS_URL", "Venus API URL را ارسال کنید:"),
+        "🔑 Set MeowMail API Key": ("SET_MEOWMAIL_KEY", "MeowMail API Key را ارسال کنید:"),
+        "🌐 Set MeowMail Domain": ("SET_MEOWMAIL_DOMAIN", "MeowMail Domain را ارسال کنید:"),
+        "🔑 Set Catchmail API Key": ("SET_CATCHMAIL_KEY", "Catchmail API Key را ارسال کنید:"),
+        "🌐 Set Catchmail Domain": ("SET_CATCHMAIL_DOMAIN", "Catchmail Domain را ارسال کنید:"),
+        "➕ Add Proxy": ("ADD_PROXY", "پروکسی‌ها را (هر خط یک مورد) ارسال کنید:"),
+        "🔑 Set Proxy Token": ("SET_PROXY_TOKEN", "Proxy Token را ارسال کنید:"),
+        "⚡ Set Proxy API URL": ("SET_PROXY_URL", "Proxy API URL را ارسال کنید:"),
+    }
+    if text in prompts:
+        st, q = prompts[text]
+        admin_states[uid] = st
+        await update.message.reply_text(q)
         return
 
     if text == "🗑 Delete All Proxies":
         save_proxies_list([])
-        kv_set("proxy_cursor", 0)
-        await update.message.reply_text("🗑️ فایل/لیست پروکسی‌ها پاک شد.", reply_markup=get_proxy_menu_keyboard())
+        await update.message.reply_text("🗑 همه پروکسی‌ها حذف شدند.", reply_markup=get_proxy_menu_keyboard())
         return
 
     if text == "📋 View Proxies":
-        proxies = get_proxies_list()
-        if not proxies:
-            await update.message.reply_text("❌ هیچ پروکسی‌ای ثبت نشده است.", reply_markup=get_proxy_menu_keyboard())
+        plist = get_proxies_list()
+        msg = "لیست پروکسی‌ها خالی است." if not plist else f"📋 تعداد: {len(plist)}\n" + "\n".join(plist[:30])
+        await update.message.reply_text(msg, reply_markup=get_proxy_menu_keyboard())
+        return
+
+    # Logs & debugging
+    if text == "لاگ و عیب‌یابی 📋":
+        errs = get_recent_errors(10)
+        body = "\n".join(f"• {e}" for e in errs) if errs else "هیچ خطای جدیدی ثبت نشده است."
+        await update.message.reply_text(
+            f"📋 لاگ و عیب‌یابی\n\nآخرین خطاها ({len(errs)}):\n{body}",
+            reply_markup=get_logs_menu_keyboard(),
+        )
+        return
+    if text == "📜 نمایش آخرین خطاها":
+        errs = get_recent_errors(20)
+        body = "\n".join(f"• {e}" for e in errs) if errs else "هیچ خطایی ثبت نشده است."
+        await update.message.reply_text(
+            f"📜 آخرین خطاها ({len(errs)}):\n\n{body}"[:3900],
+            reply_markup=get_logs_menu_keyboard(),
+        )
+        return
+    if text == "🧹 پاک‌سازی لاگ خطاها":
+        clear_worker_errors()
+        await update.message.reply_text("🧹 لیست خطاهای Worker پاک‌سازی شد.", reply_markup=get_logs_menu_keyboard())
+        return
+    if text == "🩺 بررسی سلامت (Health Check)":
+        await update.message.reply_text(_format_health_check_text(cfg), reply_markup=get_logs_menu_keyboard())
+        return
+    if text == "📥 دانلود لاگ JSON":
+        errs = get_recent_errors(50)
+        payload = json.dumps(
+            {"exported_at": datetime.datetime.now().isoformat(), "errors": errs},
+            ensure_ascii=False, indent=2
+        ).encode("utf-8")
+        bio = io.BytesIO(payload)
+        bio.name = f"worker_logs_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        await update.message.reply_document(
+            document=bio, caption=f"📥 فایل لاگ خطاها ({len(errs)} مورد)",
+            reply_markup=get_logs_menu_keyboard(),
+        )
+        return
+
+    # Workers
+    if text == "مدیریت Workerها ⚙️":
+        await update.message.reply_text(_format_worker_status_text(), reply_markup=get_workers_menu_keyboard())
+        return
+    if text == "📊 وضعیت زنده Worker":
+        await update.message.reply_text(_format_worker_status_text(), reply_markup=get_workers_menu_keyboard())
+        return
+    if text == "▶️ فعال‌سازی Worker":
+        cfg["active"] = True
+        cfg["worker_autostart"] = True
+        save_config(cfg)
+        await update.message.reply_text("▶️ Worker و پردازش صف فعال شدند.", reply_markup=get_workers_menu_keyboard())
+        return
+    if text == "⏹ توقف امن Worker":
+        cfg["active"] = False
+        cfg["worker_autostart"] = False
+        save_config(cfg)
+        await update.message.reply_text("⏹ فرمان توقف امن ثبت شد.", reply_markup=get_workers_menu_keyboard())
+        return
+    if text == "🔄 ریستارت منطقی Worker":
+        cfg["active"] = False
+        cfg["worker_autostart"] = False
+        save_config(cfg)
+        cfg["active"] = True
+        cfg["worker_autostart"] = True
+        save_config(cfg)
+        await update.message.reply_text("🔄 ریستارت منطقی Worker انجام شد (Stop → Start).", reply_markup=get_workers_menu_keyboard())
+        return
+
+    # Backup
+    if text == "بکاپ و خروجی 💾":
+        st = get_worker_status_summary()
+        await update.message.reply_text(
+            f"💾 بکاپ و خروجی\n\n👤 اکانت‌ها: {st['accounts_count']}\n📥 صف شماره‌ها: {st['queue_count']}\n⚠️ خطاها: {st['errors_count']}",
+            reply_markup=get_backup_menu_keyboard(),
+        )
+        return
+    if text == "💾 دریافت بکاپ کامل (JSON)":
+        snap = get_db_snapshot()
+        payload = json.dumps(snap, ensure_ascii=False, indent=2).encode("utf-8")
+        bio = io.BytesIO(payload)
+        bio.name = f"controller_backup_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        await update.message.reply_document(
+            document=bio, caption="💾 بکاپ کامل دیتابیس (kv_store)",
+            reply_markup=get_backup_menu_keyboard(),
+        )
+        return
+    if text == "📤 خروجی صف شماره‌ها (TXT)":
+        queue = kv_get("pending_phones_queue", [])
+        if not isinstance(queue, list) or not queue:
+            await update.message.reply_text("صف شماره‌ها در حال حاضر خالی است.", reply_markup=get_backup_menu_keyboard())
             return
-        preview = "\n".join(f"{i+1}. `{p}`" for i, p in enumerate(proxies[:30]))
-        await update.message.reply_text(f"📋 **پروکسی‌ها ({len(proxies)}):**\n\n{preview}", parse_mode="Markdown", reply_markup=get_proxy_menu_keyboard())
+        lines_out = []
+        for item in queue:
+            if isinstance(item, dict):
+                lines_out.append(str(item.get("phone", "")))
+            else:
+                lines_out.append(str(item))
+        bio = io.BytesIO("\n".join(lines_out).encode("utf-8"))
+        bio.name = f"pending_queue_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+        await update.message.reply_document(
+            document=bio, caption=f"📤 خروجی صف شماره‌ها ({len(lines_out)} مورد)",
+            reply_markup=get_backup_menu_keyboard(),
+        )
         return
-
-    if text == "🔑 Set Proxy Token":
-        admin_states[user_id] = "WAITING_PROXY_TOKEN"
-        curr = cfg.get("proxy_token") or "تنظیم نشده"
-        await update.message.reply_text(f"🔑 توکن فعلی: `{curr}`\nتوکن جدید را ارسال کنید:", parse_mode="Markdown", reply_markup=ReplyKeyboardMarkup([["🔙 بازگشت به تنظیمات"]], resize_keyboard=True))
-        return
-
-    if state == "WAITING_PROXY_TOKEN":
-        cfg["proxy_token"] = "" if text.lower() in ("clear", "none") else text
-        save_config(cfg)
-        admin_states.pop(user_id, None)
-        await update.message.reply_text("✅ توکن پروکسی ذخیره شد.", reply_markup=get_proxy_menu_keyboard())
-        return
-
-    if text == "⚡ Set Proxy API URL":
-        admin_states[user_id] = "WAITING_PROXY_API"
-        curr = cfg.get("proxy_api_url") or "تنظیم نشده"
-        await update.message.reply_text(f"⚡ API فعلی: `{curr}`\nآدرس API جدید را ارسال کنید:", parse_mode="Markdown", reply_markup=ReplyKeyboardMarkup([["🔙 بازگشت به تنظیمات"]], resize_keyboard=True))
-        return
-
-    if state == "WAITING_PROXY_API":
-        cfg["proxy_api_url"] = "" if text.lower() in ("clear", "none") else text
-        save_config(cfg)
-        admin_states.pop(user_id, None)
-        await update.message.reply_text("✅ آدرس API پروکسی ذخیره شد.", reply_markup=get_proxy_menu_keyboard())
-        return
-
-    # ایمیل
-    if text == "ایمیل 📧":
-        curr = str(cfg.get("email_server", "meowmail"))
+    if text == "📊 آمار دیتابیس":
+        st = get_worker_status_summary()
         await update.message.reply_text(
-            _format_email_settings_text(cfg),
-            parse_mode="Markdown",
-            reply_markup=get_email_menu_keyboard(curr),
+            f"📊 آمار دیتابیس\n\n👤 اکانت‌های ثبت‌شده: {st['accounts_count']}\n📥 شماره‌های در صف: {st['queue_count']}\n⚠️ خطاهای ثبت‌شده: {st['errors_count']}\n🌐 تعداد پروکسی‌ها: {len(get_proxies_list())}",
+            reply_markup=get_backup_menu_keyboard(),
         )
         return
 
-    if text in (
-        "1️⃣ Venus Server 1", "2️⃣ Venus Server 2", "🐱 MeowMail Server", "📨 Catchmail.io Server",
-        "✅ Venus Server 1 (Active)", "✅ Venus Server 2 (Active)", "✅ MeowMail Server (Active)", "✅ Catchmail.io Server (Active)",
-    ):
-        if "Catchmail.io" in text:
-            selected = "catchmail"
-        elif "MeowMail" in text:
-            selected = "meowmail"
-        elif "Server 2" in text:
-            selected = "2"
-        else:
-            selected = "1"
-        cfg["email_server"] = selected
-        save_config(cfg)
-        await update.message.reply_text(
-            f"✅ سرور ایمیل فعال به `{selected}` تغییر یافت.\n\n" + _format_email_settings_text(cfg),
-            parse_mode="Markdown",
-            reply_markup=get_email_menu_keyboard(selected),
-        )
-        return
-
-    email_prompts = {
-        "🔑 Set Venus API Key": "WAITING_VENUS_KEY",
-        "🔗 Set Venus API URL": "WAITING_VENUS_URL",
-        "🔑 Set MeowMail API Key": "WAITING_MEOW_KEY",
-        "🌐 Set MeowMail Domain": "WAITING_MEOW_DOM",
-        "🔑 Set Catchmail API Key": "WAITING_CM_KEY",
-        "🌐 Set Catchmail Domain": "WAITING_CM_DOM",
-    }
-    if text in email_prompts:
-        admin_states[user_id] = email_prompts[text]
-        await update.message.reply_text(
-            f"مقدار جدید برای **{text}** را ارسال کنید (یا `clear`):",
-            parse_mode="Markdown",
-            reply_markup=ReplyKeyboardMarkup([["🔙 بازگشت به تنظیمات"]], resize_keyboard=True),
-        )
-        return
-
-    email_key_map = {
-        "WAITING_VENUS_KEY": "email_token",
-        "WAITING_VENUS_URL": "email_api_url",
-        "WAITING_MEOW_KEY": "meowmail_api_key",
-        "WAITING_MEOW_DOM": "meowmail_domain",
-        "WAITING_CM_KEY": "catchmail_api_key",
-        "WAITING_CM_DOM": "catchmail_domain",
-    }
-    if state in email_key_map:
-        val = "" if text.lower() in ("clear", "none", "default") else text
-        cfg[email_key_map[state]] = val
-        save_config(cfg)
-        admin_states.pop(user_id, None)
-        await update.message.reply_text(
-            "✅ ذخیره شد!\n\n" + _format_email_settings_text(cfg),
-            parse_mode="Markdown",
-            reply_markup=get_email_menu_keyboard(str(cfg.get("email_server", "meowmail"))),
-        )
-        return
-
-    # عکس‌ها
-    if text == "عکس‌ها 🖼️":
-        avatars = get_avatars_list()
-        await update.message.reply_text(
-            f"🖼️ مدیریت عکس‌ها (تعداد فعلی: {len(avatars)}):",
-            reply_markup=get_photos_menu_keyboard(),
-        )
-        return
-    if text == "ارسال عکس 🖼️":
-        admin_states[user_id] = "WAITING_AVATAR"
-        await update.message.reply_text("عکس مورد نظر را ارسال کنید.")
-        return
-    if text == "حذف عکس‌ها ❌":
-        kv_set("avatars_list", [])
-        await update.message.reply_text("🗑️ عکس‌ها حذف شدند.", reply_markup=get_photos_menu_keyboard())
-        return
-
-    # رمز دو مرحله‌ای
-    if text == "رمز دو مرحله‌ای 🔐":
-        await update.message.reply_text("🔐 تنظیمات رمز دو مرحله‌ای:", reply_markup=get_tfa_menu_keyboard())
-        return
-    if text == "فعال ✅":
-        cfg["use_2fa"] = True
-        save_config(cfg)
-        await update.message.reply_text("✅ رمز دو مرحله‌ای فعال شد.", reply_markup=get_tfa_menu_keyboard())
-        return
-    if text == "غیر فعال ❌":
-        cfg["use_2fa"] = False
-        save_config(cfg)
-        await update.message.reply_text("❌ رمز دو مرحله‌ای غیرفعال شد.", reply_markup=get_tfa_menu_keyboard())
-        return
-
-    # حذف واقعی
-    if text == "حذف 🗑️":
-        await update.message.reply_text("🗑️ بخش حذف اطلاعات:", reply_markup=get_delete_menu_keyboard())
-        return
-    if text == "همه 🗑️":
-        deleted = delete_accounts_by_filter("all")
-        await update.message.reply_text(f"✅ {deleted} اکانت حذف شد.", reply_markup=get_delete_menu_keyboard())
-        return
-    if text == "کد گرفته ها 📄":
-        deleted = delete_accounts_by_filter("with_code")
-        await update.message.reply_text(f"✅ {deleted} اکانت کدگرفته حذف شد.", reply_markup=get_delete_menu_keyboard())
-        return
-
-    # خروجی واقعی با رعایت نوع تحویل فعال (پیش‌فرض: session)
-    if text == "خروجی 📥":
-        await update.message.reply_text("📥 انتخاب بخش خروجی:", reply_markup=get_export_menu_keyboard())
-        return
-    if text in ("دریافتی ها ✅", "دریافت نشده ها 🆓", "کد نگرفته ها ⏳"):
-        mode_map = {
-            "دریافتی ها ✅": "delivered",
-            "دریافت نشده ها 🆓": "undelivered",
-            "کد نگرفته ها ⏳": "no_code",
-        }
-        mode_key = mode_map[text]
-        items = list_accounts_filtered(mode_key)
-        delivery_mode = get_delivery_mode(cfg)
-        artifacts = build_delivery_artifacts(items, mode=delivery_mode, prefix=f"export_{mode_key}")
-        for filename, content, caption in artifacts[:20]:
-            buf = io.BytesIO(content)
-            buf.name = filename
-            await update.message.reply_document(document=buf, caption=caption)
-        if len(artifacts) > 20:
-            await update.message.reply_text(f"ℹ️ {len(artifacts) - 20} فایل سشن دیگر نیز آماده است؛ برای خروجی یک‌جا نوع تحویل را روی Zip بگذارید.")
-        return
-
-    # تحویل اکانت (پیش‌فرض: session)
-    if text == "تحویل اکانت 📦":
-        curr_mode = get_delivery_mode(cfg)
-        await update.message.reply_text(
-            f"📦 نحوه تحویل اکانت به ادمین\n• حالت فعال: `{curr_mode}` (پیش‌فرض: `session`)",
-            parse_mode="Markdown",
-            reply_markup=get_delivery_menu_keyboard(curr_mode),
-        )
-        return
-    if text in (
-        "سشن (Session) 📁", "✅ سشن (Session) 📁",
-        "زیپ (Zip) 🗜️", "✅ زیپ (Zip) 🗜️",
-        "JSONL 📄", "✅ JSONL 📄",
-    ):
-        if "زیپ" in text or "Zip" in text:
-            selected_mode = "zip"
-            label = "زیپ (Zip) 🗜️"
-        elif "JSONL" in text:
-            selected_mode = "jsonl"
-            label = "JSONL 📄"
-        else:
-            selected_mode = "session"
-            label = "سشن (Session) 📁"
-        cfg["delivery_mode"] = selected_mode
-        cfg["delivery_method"] = label
-        save_config(cfg)
-        await update.message.reply_text(
-            f"✅ نوع تحویل به ادمین روی «{label}» تنظیم شد.",
-            reply_markup=get_delivery_menu_keyboard(selected_mode),
-        )
-        return
-
-    if text == "آمار 📊":
-        accounts = kv_get("accounts_pool", {})
-        by_country = kv_get("accounts_by_country", {})
-        await update.message.reply_text(
-            f"🔢 **آمار شماره‌ها**\n• کل: `{len(accounts)}`\n• کشورها: `{len(by_country)}`\n• تحویل فعال: `{get_delivery_mode(cfg)}`",
-            parse_mode="Markdown",
-            reply_markup=get_settings_keyboard(),
-        )
-        return
-
-    if text == "⚙️ System Toggle":
-        cfg["active"] = not cfg.get("active", True)
-        save_config(cfg)
-        await update.message.reply_text(f"Status: {'ONLINE 🟢' if cfg['active'] else 'OFFLINE 🔴'}")
-        return
-
-    if text == "🗑️ Delete by Country":
-        await update.message.reply_text(
-            "Select a country to **DELETE** its numbers from the database:",
-            parse_mode="Markdown",
-            reply_markup=_country_inline_keyboard("del_country"),
-        )
-        return
-
-    if text == "📤 Export by Country":
-        await update.message.reply_text(
-            "Select a country to **EXPORT** its numbers & sessions:",
-            parse_mode="Markdown",
-            reply_markup=_country_inline_keyboard("exp_country"),
-        )
-        return
-
-    if text == "💵 Set Email Price":
-        admin_states[user_id] = "WAITING_PRICE"
-        await update.message.reply_text("Enter new price (USD):", reply_markup=ReplyKeyboardMarkup([["🔙 بازگشت به منوی اصلی"]], resize_keyboard=True))
-        return
-
-    if state == "WAITING_PRICE":
-        try:
-            cfg.setdefault("prices", {})["MailTM"] = round(max(0.0, float(text)), 4)
-            save_config(cfg)
-            admin_states.pop(user_id, None)
-            await update.message.reply_text("✅ Price updated.", reply_markup=get_admin_keyboard())
-        except ValueError:
-            await update.message.reply_text("❌ Invalid number.")
-
-
-async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    if user_id != ADMIN_ID:
-        return
-    state = admin_states.get(user_id)
-    doc = update.message.document
-    if not doc:
-        return
-    raw_bytes = bytes(await (await doc.get_file()).download_as_bytearray())
-    content = raw_bytes.decode("utf-8", errors="ignore")
-
-    if state == "WAITING_PROXIES":
-        lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
-        existing = get_proxies_list()
-        existing.extend(lines)
-        save_proxies_list(existing)
-        admin_states.pop(user_id, None)
-        await update.message.reply_text(f"✅ {len(lines)} پروکسی از فایل ذخیره شد.", reply_markup=get_proxy_menu_keyboard())
-        return
-
-    if state == "WAITING_NUMBERS_TXT":
-        lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
-        kv_set("uploaded_numbers_lines", lines)
-        admin_states.pop(user_id, None)
-        await update.message.reply_text(f"✅ فایل شماره‌ها ({len(lines)} خط) ذخیره شد.", reply_markup=get_settings_keyboard())
+    await update.message.reply_text("گزینه نامعتبر است.", reply_markup=get_main_keyboard())
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    data = query.data or ""
-    await query.answer()
-
-    if query.from_user.id != ADMIN_ID:
+    if await _deny_non_admin(update):
         return
-
-    if data.startswith("del_country:"):
-        country = data.split(":", 1)[1]
-        by_country = kv_get("accounts_by_country", {})
-        accounts = kv_get("accounts_pool", {})
-        phones = by_country.pop(country, [])
-        for p in phones:
-            accounts.pop(p, None)
-        kv_set("accounts_by_country", by_country)
-        kv_set("accounts_pool", accounts)
-        await query.edit_message_text(f"🗑️ Deleted `{len(phones)}` accounts for country `{country}`.", parse_mode="Markdown")
-        return
-
-    if data.startswith("exp_country:"):
-        country = data.split(":", 1)[1]
-        by_country = kv_get("accounts_by_country", {})
-        accounts = kv_get("accounts_pool", {})
-        phones = by_country.get(country, [])
-        records = []
-        for p in phones:
-            rec = accounts.get(p, {})
-            if isinstance(rec, dict):
-                item = dict(rec)
-                item["phone"] = p
-                item["string_session_plain"] = decrypt_session(rec.get("string_session", ""))
-                records.append(item)
-        delivery_mode = get_delivery_mode(get_config())
-        artifacts = build_delivery_artifacts(records, mode=delivery_mode, prefix=f"accounts_{country}")
-        for filename, content, caption in artifacts[:20]:
-            buf = io.BytesIO(content)
-            buf.name = filename
-            await query.message.reply_document(document=buf, caption=caption)
-        return
+    if update.callback_query:
+        await update.callback_query.answer()
 
 
 def main():
     if os.getenv("DISABLE_KEEPALIVE", "0") != "1":
         start_keep_alive()
-    request = HTTPXRequest(connection_pool_size=20, connect_timeout=20.0, read_timeout=30.0)
+    request = HTTPXRequest(connect_timeout=30.0, read_timeout=30.0, write_timeout=30.0, pool_timeout=30.0)
     app = ApplicationBuilder().token(TOKEN).request(request).build()
     app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    app.add_handler(CallbackQueryHandler(handle_callback))
-    logger.info("Controller Bot is running...")
+    logger.info("Controller Bot v7 started (3+Settings main menu, real stats/export/delete+recycle).")
     app.run_polling(drop_pending_updates=True)
 
 

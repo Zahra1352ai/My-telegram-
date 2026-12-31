@@ -13,16 +13,17 @@ from urllib.parse import urlparse
 import httpx
 from telethon import TelegramClient
 from telethon.sessions import StringSession
-from telethon.tl.functions.photos import UploadProfilePhotoRequest
-from telethon.tl.functions.account import UpdatePasswordRequest
+from telethon.tl.functions.account import UpdateProfileRequest
 from telethon.errors import (
-    SessionPasswordNeededError,
     PhoneCodeInvalidError,
     PhoneCodeExpiredError,
     FloodWaitError,
 )
 
-from receiver_bridge import inject_account_to_db, kv_get, kv_set, mark_account_delivered
+from receiver_bridge import (
+    inject_account_to_db, kv_get, kv_set, mark_account_delivered,
+    pop_next_phone, record_worker_error,
+)
 from bot_patch_helpers import get_delivery_mode, build_delivery_artifacts
 
 logging.basicConfig(
@@ -37,6 +38,113 @@ CONTROLLER_BOT_TOKEN = os.getenv("CONTROLLER_BOT_TOKEN", "8380472678:AAHWi79071Q
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8093069505"))
 MEOWMAIL_BASE = "https://api.meowmail.in/api/v1"
 CATCHMAIL_BASE = "https://api.catchmail.io/api/v1"
+
+# Country -> (Faker locales, Telegram lang_code, fallback names)
+COUNTRY_PROFILE_MAP: Dict[str, Dict[str, Any]] = {
+    "USA": {
+        "locales": ["en_US"],
+        "lang_code": "en",
+        "first": ["James", "Michael", "David", "Sarah", "Emily", "Hannah"],
+        "last": ["Smith", "Johnson", "Williams", "Brown", "Miller", "Davis"],
+    },
+    "UK": {
+        "locales": ["en_GB"],
+        "lang_code": "en",
+        "first": ["Oliver", "Harry", "George", "Amelia", "Olivia", "Isla"],
+        "last": ["Taylor", "Davies", "Evans", "Wilson", "Thomas", "Roberts"],
+    },
+    "DE": {
+        "locales": ["de_DE"],
+        "lang_code": "de",
+        "first": ["Lukas", "Leon", "Finn", "Hannah", "Mia", "Emma"],
+        "last": ["Müller", "Schmidt", "Schneider", "Fischer", "Weber", "Meyer"],
+    },
+    "CA": {
+        "locales": ["en_CA", "fr_CA"],
+        "lang_code": "en",
+        "first": ["Liam", "Noah", "Lucas", "Charlotte", "Chloe", "Zoey"],
+        "last": ["Tremblay", "Roy", "Gagnon", "MacDonald", "Lee", "Martin"],
+    },
+    "IR": {
+        "locales": ["fa_IR"],
+        "lang_code": "fa",
+        "first": ["علی", "محمد", "امیر", "سارا", "مریم", "نگار"],
+        "last": ["محمدی", "رضایی", "کریمی", "حسینی", "موسوی", "احمدی"],
+    },
+    "RU": {
+        "locales": ["ru_RU"],
+        "lang_code": "ru",
+        "first": ["Александр", "Дмитрий", "Максим", "Анна", "Елена", "София"],
+        "last": ["Иванов", "Смирнов", "Кузнецов", "Попов", "Васильев", "Соколов"],
+    },
+    "ID": {
+        "locales": ["id_ID"],
+        "lang_code": "id",
+        "first": ["Budi", "Agus", "Rizky", "Siti", "Dewi", "Putri"],
+        "last": ["Pratama", "Saputra", "Wijaya", "Kusuma", "Hidayat", "Nugroho"],
+    },
+    "BR": {
+        "locales": ["pt_BR"],
+        "lang_code": "pt-br",
+        "first": ["Lucas", "Gabriel", "Mateus", "Julia", "Ana", "Beatriz"],
+        "last": ["Silva", "Santos", "Oliveira", "Souza", "Lima", "Pereira"],
+    },
+    "FR": {
+        "locales": ["fr_FR"],
+        "lang_code": "fr",
+        "first": ["Lucas", "Louis", "Hugo", "Emma", "Louise", "Camille"],
+        "last": ["Martin", "Bernard", "Dubois", "Thomas", "Robert", "Richard"],
+    },
+    "TR": {
+        "locales": ["tr_TR"],
+        "lang_code": "tr",
+        "first": ["Emre", "Kerem", "Arda", "Zeynep", "Elif", "Defne"],
+        "last": ["Yılmaz", "Kaya", "Demir", "Çelik", "Şahin", "Yıldız"],
+    },
+    "AE": {
+        "locales": ["ar_AE", "en_US"],
+        "lang_code": "ar",
+        "first": ["محمد", "أحمد", "عمر", "مريم", "فاطمة", "نورة"],
+        "last": ["المنصوري", "المهيري", "الكتبي", "الشامسي", "القاسمي", "العلي"],
+    },
+}
+
+DEVICE_PROFILES: List[Dict[str, str]] = [
+    {"device_model": "Samsung Galaxy S24", "system_version": "Android 14", "app_version": "10.14.5"},
+    {"device_model": "Samsung Galaxy A55", "system_version": "Android 14", "app_version": "10.13.2"},
+    {"device_model": "iPhone 15 Pro", "system_version": "iOS 17.6", "app_version": "10.14.1"},
+    {"device_model": "Pixel 8 Pro", "system_version": "Android 14", "app_version": "10.14.0"},
+    {"device_model": "Xiaomi 14", "system_version": "Android 14", "app_version": "10.12.4"},
+]
+
+
+def generate_localized_name(country: str) -> Tuple[str, str, str]:
+    """
+    Returns (first_name, last_name, lang_code) localized to the target country.
+    Uses Faker when available with safe fallback to country dictionaries.
+    """
+    code = str(country or "USA").strip().upper()
+    profile = COUNTRY_PROFILE_MAP.get(code, COUNTRY_PROFILE_MAP["USA"])
+    locales = profile.get("locales") or ["en_US"]
+    lang_code = str(profile.get("lang_code") or "en")
+
+    try:
+        from faker import Faker
+        for loc in locales:
+            try:
+                fk = Faker(loc)
+                first = str(fk.first_name()).strip()
+                last = str(fk.last_name()).strip()
+                if first and last:
+                    return first, last, lang_code
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    first_list = profile.get("first") or ["Alex"]
+    last_list = profile.get("last") or ["Taylor"]
+    return random.choice(first_list), random.choice(last_list), lang_code
 
 
 def parse_proxy(proxy_url: str) -> Optional[Tuple]:
@@ -69,58 +177,55 @@ def parse_proxy(proxy_url: str) -> Optional[Tuple]:
         return None
 
 
-def get_next_proxy() -> Optional[str]:
+def _get_proxy_cooldowns() -> Dict[str, float]:
+    data = kv_get("proxy_cooldowns", {})
+    return data if isinstance(data, dict) else {}
+
+
+def _mark_proxy_cooldown(proxy_url: str, seconds: int = 120) -> None:
+    if not proxy_url:
+        return
+    cds = _get_proxy_cooldowns()
+    cds[proxy_url] = time.time() + max(10, int(seconds))
+    kv_set("proxy_cooldowns", cds)
+
+
+def get_next_proxy(require_proxy: bool = False) -> Optional[str]:
     proxies = kv_get("proxies_list", [])
     if not isinstance(proxies, list) or not proxies:
         return None
+    clean_proxies = [str(p).strip() for p in proxies if str(p).strip()]
+    if not clean_proxies:
+        return None
+
+    now = time.time()
+    cds = _get_proxy_cooldowns()
+    healthy = [p for p in clean_proxies if float(cds.get(p, 0.0) or 0.0) <= now]
+    pool = healthy if healthy else clean_proxies
+
     idx = kv_get("proxy_cursor", 0)
     if not isinstance(idx, int):
         idx = 0
-    selected = proxies[idx % len(proxies)]
-    kv_set("proxy_cursor", (idx + 1) % len(proxies))
-    return str(selected).strip()
+    selected = pool[idx % len(pool)]
+    kv_set("proxy_cursor", (idx + 1) % len(pool))
+    return selected
 
 
-def pop_next_number() -> Optional[str]:
-    lines = kv_get("uploaded_numbers_lines", [])
-    if not isinstance(lines, list) or not lines:
-        return None
-    phone = str(lines[0]).strip()
-    kv_set("uploaded_numbers_lines", lines[1:])
-    return phone
-
-
-def pick_avatar_bytes() -> Optional[bytes]:
-    avatars = kv_get("avatars_list", [])
-    if not isinstance(avatars, list) or not avatars:
-        return None
-    item = random.choice(avatars)
-    if isinstance(item, dict):
-        b64 = item.get("b64", "")
-        if b64:
-            try:
-                return base64.b64decode(b64)
-            except Exception:
-                return None
-        path = item.get("path", "")
-        if path and os.path.exists(path):
-            try:
-                with open(path, "rb") as f:
-                    return f.read()
-            except Exception:
-                return None
-    elif isinstance(item, str):
-        if os.path.exists(item):
-            try:
-                with open(item, "rb") as f:
-                    return f.read()
-            except Exception:
-                return None
-        try:
-            return base64.b64decode(item)
-        except Exception:
-            return None
-    return None
+def _build_client(phone: str, proxy_tuple: Optional[Tuple], lang_code: str) -> TelegramClient:
+    dev = random.choice(DEVICE_PROFILES)
+    return TelegramClient(
+        StringSession(),
+        int(os.getenv("TG_API_ID", str(DEFAULT_API_ID or 0)) or 0),
+        (os.getenv("TG_API_HASH", "") or DEFAULT_API_HASH or "").strip(),
+        proxy=proxy_tuple,
+        device_model=dev["device_model"],
+        system_version=dev["system_version"],
+        app_version=dev["app_version"],
+        lang_code=lang_code,
+        system_lang_code=lang_code,
+        connection_retries=2,
+        retry_delay=2,
+    )
 
 
 async def deliver_account_to_admin(
@@ -130,8 +235,8 @@ async def deliver_account_to_admin(
     admin_id: int = ADMIN_ID,
 ) -> bool:
     """
-    Sends the created account to ADMIN_ID via Controller Bot according to
-    configured delivery mode (default: 'session').
+    Sends the created account to ADMIN_ID (receiver bot pipeline) according to
+    configured delivery mode (default: 'session'). 2FA is intentionally left to receiver bot.
     """
     if not bot_token or not admin_id:
         return False
@@ -214,74 +319,6 @@ class EmailProvider:
                 pass
         return address
 
-    async def wait_for_code(self, address: str, timeout_sec: int = 90, poll_interval: float = 4.0) -> Optional[str]:
-        deadline = time.time() + timeout_sec
-        seen_codes = set()
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            while time.time() < deadline:
-                code = await self._fetch_latest_code(client, address)
-                if code and code not in seen_codes:
-                    seen_codes.add(code)
-                    return code
-                await asyncio.sleep(poll_interval)
-        return None
-
-    async def _fetch_latest_code(self, client: httpx.AsyncClient, address: str) -> Optional[str]:
-        try:
-            if self.server in ("1", "2", "venus"):
-                venus_url = str(self.config.get("email_api_url") or "https://venusads.ir/api/V1/email/").strip()
-                venus_key = str(self.config.get("email_token") or "").strip()
-                r = await client.get(
-                    venus_url,
-                    headers={"Authorization": f"Bearer {venus_key}"} if venus_key else {},
-                    params={"email": address, "server": self.server},
-                )
-                if r.status_code == 200:
-                    m = re.findall(r"(?<!\d)(\d{5,6})(?!\d)", r.text or "")
-                    if m:
-                        return m[-1]
-                return None
-
-            if self.server == "catchmail":
-                headers = {"Accept": "application/json"}
-                api_key = str(self.config.get("catchmail_api_key", "") or "").strip()
-                if api_key:
-                    headers["X-API-Key"] = api_key
-                r = await client.get(f"{CATCHMAIL_BASE}/mailbox", headers=headers, params={"address": address})
-                if r.status_code != 200:
-                    return None
-                payload = r.json() if r.text else {}
-                messages = payload.get("messages", []) if isinstance(payload, dict) else []
-                for msg in messages[:5]:
-                    subj = str(msg.get("subject", ""))
-                    body = str(msg.get("body", ""))
-                    m = re.findall(r"(?<!\d)(\d{5,6})(?!\d)", f"{subj}\n{body}")
-                    if m:
-                        return m[-1]
-                return None
-
-            headers = {"Accept": "application/json"}
-            api_key = str(self.config.get("meowmail_api_key", "") or "").strip()
-            if api_key:
-                headers["Authorization"] = f"Bearer {api_key}"
-            r = await client.get(f"{MEOWMAIL_BASE}/inboxes/{address}/emails", headers=headers)
-            if r.status_code != 200:
-                return None
-            payload = r.json() if r.text else []
-            messages = payload if isinstance(payload, list) else (
-                payload.get("data") or payload.get("messages") or payload.get("emails") or []
-            )
-            for msg in messages[:5]:
-                subj = str(msg.get("subject", ""))
-                txt = str(msg.get("text_body") or msg.get("text") or "")
-                html = re.sub(r"<[^>]+>", " ", str(msg.get("html_body") or msg.get("html") or ""))
-                m = re.findall(r"(?<!\d)(\d{5,6})(?!\d)", f"{subj}\n{txt}\n{html}")
-                if m:
-                    return m[-1]
-        except Exception as e:
-            logger.debug("Email poll error for %s: %s", address, e)
-        return None
-
 
 async def build_and_deliver_account(
     phone: str,
@@ -289,18 +326,16 @@ async def build_and_deliver_account(
     sms_code_coro,
     api_id: int = DEFAULT_API_ID,
     api_hash: str = DEFAULT_API_HASH,
-    two_fa_password: str = "",
     email_domain: str = "",
     timeout_sec: int = 120,
     proxy_url: Optional[str] = None,
-    strict_proxy: bool = False,
-    apply_avatar: bool = True,
+    strict_proxy: bool = True,
     send_to_admin: bool = True,
 ) -> Dict[str, Any]:
     """
-    Connects with Telethon using proxy only when provided/configured (or strict_proxy),
-    requests SMS code, optionally sets avatar & 2FA from config, saves to DB,
-    and delivers to ADMIN_ID using configured delivery mode (default: session).
+    Connects with Telethon strictly through bot-configured proxy (anti-freeze),
+    sets country-localized name, optional avatar, saves to DB, and delivers to
+    receiver/admin without setting 2FA.
     """
     if not api_id or not api_hash:
         return {"ok": False, "error": "TG_API_ID / TG_API_HASH not configured"}
@@ -313,52 +348,44 @@ async def build_and_deliver_account(
         return {"ok": False, "error": "account_creation_paused"}
 
     chosen_country = (country or config.get("country") or "UNKNOWN").strip().upper()
-    if proxy_url is not None:
-        chosen_proxy = proxy_url.strip() or None
-    elif strict_proxy:
-        chosen_proxy = get_next_proxy()
-    else:
-        chosen_proxy = get_next_proxy()
+    chosen_proxy = (proxy_url.strip() if proxy_url else "") or get_next_proxy(require_proxy=strict_proxy)
+    if strict_proxy and not chosen_proxy:
+        record_worker_error(f"Blocked account creation for {phone}: no proxy configured in bot.")
+        return {"ok": False, "error": "proxy_required_for_anti_freeze"}
 
     proxy_tuple = parse_proxy(chosen_proxy) if chosen_proxy else None
-    client = TelegramClient(StringSession(), api_id, api_hash, proxy=proxy_tuple)
+    if strict_proxy and not proxy_tuple:
+        _mark_proxy_cooldown(chosen_proxy, 180)
+        record_worker_error(f"Invalid proxy format for {phone}: {chosen_proxy}")
+        return {"ok": False, "error": "invalid_proxy_format"}
+
+    first_name, last_name, lang_code = generate_localized_name(chosen_country)
+    client = _build_client(phone, proxy_tuple, lang_code)
 
     email_provider = EmailProvider(config)
     email_used = await email_provider.create_email(preferred_domain=email_domain)
-    target_2fa = (two_fa_password or (config.get("password_2fa") if config.get("use_2fa") else "") or "").strip()
 
     async def _run():
+        await asyncio.sleep(random.uniform(1.5, 4.0))
         await client.connect()
         sent = await client.send_code_request(phone)
+        await asyncio.sleep(random.uniform(1.0, 2.5))
 
         code = await sms_code_coro()
         if not code:
             raise TimeoutError("SMS code not received in time")
 
+        await client.sign_in(phone=phone, code=str(code).strip(), phone_code_hash=sent.phone_code_hash)
+        await asyncio.sleep(random.uniform(2.0, 4.5))
+
+        # Apply country-localized profile name (no 2FA here; handled by receiver bot)
+        profile_updated = False
         try:
-            await client.sign_in(phone=phone, code=str(code).strip(), phone_code_hash=sent.phone_code_hash)
-        except SessionPasswordNeededError:
-            if not target_2fa:
-                raise
-            await client.sign_in(password=target_2fa)
-
-        avatar_applied = False
-        if apply_avatar:
-            avatar_bytes = pick_avatar_bytes()
-            if avatar_bytes:
-                try:
-                    uploaded = await client.upload_file(avatar_bytes, file_name="avatar.jpg")
-                    await client(UploadProfilePhotoRequest(file=uploaded))
-                    avatar_applied = True
-                    await asyncio.sleep(random.uniform(1.5, 3.0))
-                except Exception as e:
-                    logger.warning("Avatar upload failed for %s: %s", phone, e)
-
-        if target_2fa and config.get("use_2fa", False):
-            try:
-                await client(UpdatePasswordRequest(password=target_2fa, hint=""))
-            except Exception as e:
-                logger.warning("2FA update skipped/failed for %s: %s", phone, e)
+            await client(UpdateProfileRequest(first_name=first_name, last_name=last_name, about=""))
+            profile_updated = True
+            await asyncio.sleep(random.uniform(1.5, 3.0))
+        except Exception as e:
+            logger.warning("UpdateProfileRequest failed for %s: %s", phone, e)
 
         me = await client.get_me()
         session_str = client.session.save()
@@ -368,12 +395,15 @@ async def build_and_deliver_account(
             "country": chosen_country,
             "string_session": session_str,
             "email": email_used,
-            "two_fa": target_2fa,
+            "two_fa": "",
             "meta": {
                 "tg_id": getattr(me, "id", None),
                 "username": getattr(me, "username", None),
+                "first_name": first_name,
+                "last_name": last_name,
+                "lang_code": lang_code,
+                "profile_updated": profile_updated,
                 "proxy": chosen_proxy or "",
-                "avatar_applied": avatar_applied,
                 "code_received": True,
                 "delivered": False,
                 "created_at": int(time.time()),
@@ -393,17 +423,22 @@ async def build_and_deliver_account(
             **res,
             "tg_id": getattr(me, "id", None),
             "email": email_used,
-            "avatar_applied": avatar_applied,
+            "first_name": first_name,
+            "last_name": last_name,
             "delivered_to_admin": delivered_ok,
         }
 
     try:
         return await asyncio.wait_for(_run(), timeout=timeout_sec)
     except FloodWaitError as e:
+        if chosen_proxy:
+            _mark_proxy_cooldown(chosen_proxy, min(int(e.seconds) + 60, 900))
         return {"ok": False, "error": f"flood_wait_{e.seconds}s"}
     except (PhoneCodeInvalidError, PhoneCodeExpiredError) as e:
         return {"ok": False, "error": f"code_error: {type(e).__name__}"}
     except Exception as e:
+        if chosen_proxy:
+            _mark_proxy_cooldown(chosen_proxy, 120)
         logger.exception("Account worker failed for %s", phone)
         return {"ok": False, "error": str(e)}
     finally:
@@ -411,3 +446,83 @@ async def build_and_deliver_account(
             await client.disconnect()
         except Exception:
             pass
+
+
+async def _process_one_job(job: Dict[str, Any], cfg: Dict[str, Any]) -> None:
+    phone = str(job.get("phone") or "").strip()
+    country = str(job.get("country") or cfg.get("country") or "USA").strip().upper()
+    if not phone:
+        return
+    api_id = int(os.getenv("TG_API_ID", str(DEFAULT_API_ID or 0)) or 0)
+    api_hash = (os.getenv("TG_API_HASH", "") or DEFAULT_API_HASH or "").strip()
+    if not api_id or not api_hash:
+        record_worker_error(f"TG_API_ID/TG_API_HASH missing for {phone} ({country})")
+        await asyncio.sleep(5)
+        return
+
+    proxy_url = get_next_proxy(require_proxy=True)
+    if not proxy_url:
+        record_worker_error(f"Skipped {phone} ({country}): no proxy configured in bot (anti-freeze).")
+        await asyncio.sleep(5)
+        return
+
+    proxy_tuple = parse_proxy(proxy_url)
+    if not proxy_tuple:
+        _mark_proxy_cooldown(proxy_url, 180)
+        record_worker_error(f"Invalid proxy for {phone} ({country}): {proxy_url}")
+        await asyncio.sleep(3)
+        return
+
+    first_name, last_name, lang_code = generate_localized_name(country)
+    client = _build_client(phone, proxy_tuple, lang_code)
+    try:
+        await asyncio.sleep(random.uniform(2.0, 5.0))
+        await client.connect()
+        sent = await client.send_code_request(phone)
+        logger.info(
+            "Code request sent for %s (%s, name=%s %s, proxy=%s), hash=%s",
+            phone, country, first_name, last_name, proxy_url, getattr(sent, "phone_code_hash", "")
+        )
+        record_worker_error(
+            f"Pending OTP for {phone} ({country}, {first_name} {last_name}) via proxy - awaiting receiver/code"
+        )
+    except FloodWaitError as e:
+        _mark_proxy_cooldown(proxy_url, min(int(e.seconds) + 60, 900))
+        record_worker_error(f"FloodWait {e.seconds}s on {phone} (proxy cooled down)")
+        await asyncio.sleep(min(int(e.seconds), 60))
+    except Exception as e:
+        _mark_proxy_cooldown(proxy_url, 120)
+        record_worker_error(f"Worker error on {phone}: {e}")
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+async def worker_loop() -> None:
+    logger.info("Account worker auto-loop started (anti-freeze + localized names + no-2FA).")
+    while True:
+        try:
+            cfg = kv_get("config", {})
+            if not isinstance(cfg, dict) or not cfg.get("active", False):
+                await asyncio.sleep(3)
+                continue
+            job = pop_next_phone()
+            if not job:
+                await asyncio.sleep(3)
+                continue
+            await _process_one_job(job, cfg)
+            # Anti-freeze pacing between accounts
+            await asyncio.sleep(random.uniform(4.0, 9.0))
+        except Exception as e:
+            record_worker_error(f"Loop exception: {e}")
+            await asyncio.sleep(5)
+
+
+def main_worker() -> None:
+    asyncio.run(worker_loop())
+
+
+if __name__ == "__main__":
+    main_worker()

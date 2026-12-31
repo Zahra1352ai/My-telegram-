@@ -7,7 +7,7 @@ import io
 import json
 import zipfile
 from typing import Dict, Any, Optional, List, Tuple
-from receiver_bridge import kv_get, kv_set, decrypt_session
+from receiver_bridge import kv_get, kv_set, decrypt_session, enqueue_phones
 
 DEFAULT_DELIVERY_MODE = "session"
 
@@ -147,19 +147,129 @@ def list_accounts_filtered(mode: str = "all") -> List[Dict[str, Any]]:
     return result
 
 
-def delete_accounts_by_filter(mode: str = "all") -> int:
+def get_phone_stats_by_country() -> Dict[str, Dict[str, int]]:
+    """
+    Aggregates real statistics per country from accounts_pool,
+    accounts_by_country, and pending_phones_queue.
+    """
     accounts = kv_get("accounts_pool", {})
-    if not isinstance(accounts, dict) or not accounts:
-        return 0
+    if not isinstance(accounts, dict):
+        accounts = {}
+    by_country = kv_get("accounts_by_country", {})
+    if not isinstance(by_country, dict):
+        by_country = {}
+    queue = kv_get("pending_phones_queue", [])
+    if not isinstance(queue, list):
+        queue = []
+
+    stats: Dict[str, Dict[str, int]] = {}
+
+    def _ensure(c: str) -> Dict[str, int]:
+        c = str(c or "UNKNOWN").strip().upper() or "UNKNOWN"
+        if c not in stats:
+            stats[c] = {
+                "total": 0,
+                "with_code": 0,
+                "no_code": 0,
+                "delivered": 0,
+                "undelivered": 0,
+                "queued": 0,
+            }
+        return stats[c]
+
+    seen_phones = set()
+    for phone, rec in accounts.items():
+        if not isinstance(rec, dict):
+            continue
+        c = str(rec.get("country") or "UNKNOWN").strip().upper()
+        st = _ensure(c)
+        st["total"] += 1
+        seen_phones.add(str(phone).strip())
+        if bool(rec.get("code_received", False)):
+            st["with_code"] += 1
+        else:
+            st["no_code"] += 1
+        if bool(rec.get("delivered", False)):
+            st["delivered"] += 1
+        else:
+            st["undelivered"] += 1
+
+    for c, phones in by_country.items():
+        if not isinstance(phones, list):
+            continue
+        st = _ensure(c)
+        for p in phones:
+            ps = str(p).strip()
+            if ps and ps not in seen_phones:
+                st["total"] += 1
+                st["no_code"] += 1
+                st["undelivered"] += 1
+                seen_phones.add(ps)
+
+    for item in queue:
+        if isinstance(item, dict):
+            c = str(item.get("country") or "UNKNOWN").strip().upper()
+            _ensure(c)["queued"] += 1
+        else:
+            _ensure("UNKNOWN")["queued"] += 1
+
+    return dict(sorted(stats.items(), key=lambda kv: kv[0]))
+
+
+def export_phones_txt_by_status(status: str) -> Tuple[str, bytes, int]:
+    """
+    Exports phone numbers as a plain .txt file (one phone per line),
+    matching the format uploaded by the user.
+    status: 'with_code', 'no_code', 'undelivered'
+    """
+    items = list_accounts_filtered(status)
+    phones = [str(it.get("phone", "")).strip() for it in items if str(it.get("phone", "")).strip()]
+
+    if status in ("no_code", "undelivered"):
+        seen = set(phones)
+        queue = kv_get("pending_phones_queue", [])
+        if isinstance(queue, list):
+            for q in queue:
+                p = str(q.get("phone", "") if isinstance(q, dict) else q).strip()
+                if p and p not in seen:
+                    phones.append(p)
+                    seen.add(p)
+
+    content = "\n".join(phones).encode("utf-8")
+    return f"phones_{status}.txt", content, len(phones)
+
+
+def delete_accounts_by_filter(mode: str = "all") -> Tuple[int, int]:
+    """
+    Deletes accounts according to mode:
+      - 'all': clears accounts_pool, accounts_by_country, and pending_phones_queue.
+      - 'with_code': deletes all code_received==True accounts from pool & country index,
+        and recycles code_received==False numbers back into pending_phones_queue.
+    Returns (deleted_count, recycled_count).
+    """
+    accounts = kv_get("accounts_pool", {})
+    if not isinstance(accounts, dict):
+        accounts = {}
+
+    if mode == "all":
+        deleted_count = len(accounts)
+        kv_set("accounts_pool", {})
+        kv_set("accounts_by_country", {})
+        kv_set("pending_phones_queue", [])
+        return deleted_count, 0
+
     to_delete: List[str] = []
+    to_recycle: List[Tuple[str, str]] = []
     for phone, rec in accounts.items():
         if not isinstance(rec, dict):
             continue
         code_received = bool(rec.get("code_received", False))
-        if mode == "all":
+        country = str(rec.get("country") or "USA").strip().upper()
+        if code_received:
             to_delete.append(phone)
-        elif mode == "with_code" and code_received:
-            to_delete.append(phone)
+        else:
+            to_recycle.append((phone, country))
+
     for phone in to_delete:
         accounts.pop(phone, None)
     kv_set("accounts_pool", accounts)
@@ -174,4 +284,25 @@ def delete_accounts_by_filter(mode: str = "all") -> int:
             if kept:
                 new_by_country[c] = kept
         kv_set("accounts_by_country", new_by_country)
-    return len(to_delete)
+
+    # Recycle code_received == False numbers back into pending_phones_queue (avoiding duplicates)
+    existing_queue = kv_get("pending_phones_queue", [])
+    if not isinstance(existing_queue, list):
+        existing_queue = []
+    queued_phones = {
+        str(q.get("phone", "") if isinstance(q, dict) else q).strip()
+        for q in existing_queue
+    }
+    recycled_by_country: Dict[str, List[str]] = {}
+    recycled_count = 0
+    for phone, country in to_recycle:
+        p = str(phone).strip()
+        if p and p not in queued_phones:
+            recycled_by_country.setdefault(country, []).append(p)
+            queued_phones.add(p)
+            recycled_count += 1
+
+    for country, plist in recycled_by_country.items():
+        enqueue_phones(plist, country=country)
+
+    return len(to_delete), recycled_count

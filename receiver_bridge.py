@@ -221,3 +221,99 @@ def create_app() -> web.Application:
 
 if __name__ == "__main__":
     web.run_app(create_app(), host=BRIDGE_HOST, port=BRIDGE_PORT)
+
+
+def enqueue_phones(phones, country: str = "USA") -> int:
+    clean = [str(p).strip() for p in (phones or []) if str(p).strip()]
+    if not clean:
+        return 0
+    queue = kv_get("pending_phones_queue", [])
+    if not isinstance(queue, list):
+        queue = []
+    for p in clean:
+        queue.append({"phone": p, "country": country})
+    kv_set("pending_phones_queue", queue)
+    by_c = kv_get("accounts_by_country", {})
+    if not isinstance(by_c, dict):
+        by_c = {}
+    lst = by_c.get(country, [])
+    if not isinstance(lst, list):
+        lst = []
+    for p in clean:
+        if p not in lst:
+            lst.append(p)
+    by_c[country] = lst
+    kv_set("accounts_by_country", by_c)
+    return len(clean)
+
+def get_queue_count() -> int:
+    queue = kv_get("pending_phones_queue", [])
+    return len(queue) if isinstance(queue, list) else 0
+
+def clear_phone_queue() -> None:
+    kv_set("pending_phones_queue", [])
+
+def get_recent_errors(limit: int = 5):
+    errs = kv_get("worker_errors", [])
+    if not isinstance(errs, list):
+        return []
+    return [str(e) for e in errs[-limit:]]
+
+
+def pop_next_phone():
+    with _db_lock:
+        queue = kv_get("pending_phones_queue", [])
+        if not isinstance(queue, list) or not queue:
+            return None
+        item = queue.pop(0)
+        kv_set("pending_phones_queue", queue)
+        return item
+
+def record_worker_error(msg: str, limit: int = 25) -> None:
+    with _db_lock:
+        errs = kv_get("worker_errors", [])
+        if not isinstance(errs, list):
+            errs = []
+        errs.append(str(msg))
+        kv_set("worker_errors", errs[-limit:])
+
+
+# === V6 Helpers: Worker Status, Logs & Snapshots ===
+def clear_worker_errors() -> None:
+    kv_set("worker_errors", [])
+
+
+def get_db_snapshot() -> Dict[str, Any]:
+    with _db_lock:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT key, value FROM kv_store")
+        rows = cur.fetchall()
+        conn.close()
+        out: Dict[str, Any] = {}
+        for k, v in rows:
+            try:
+                out[k] = json.loads(v) if v is not None else None
+            except Exception:
+                out[k] = v
+        return out
+
+
+def get_worker_status_summary() -> Dict[str, Any]:
+    cfg = kv_get("config", {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    queue = kv_get("pending_phones_queue", [])
+    q_len = len(queue) if isinstance(queue, list) else 0
+    accounts = kv_get("accounts_pool", {})
+    acc_len = len(accounts) if isinstance(accounts, dict) else 0
+    errs = kv_get("worker_errors", [])
+    err_len = len(errs) if isinstance(errs, list) else 0
+    return {
+        "active": bool(cfg.get("active", True)),
+        "worker_autostart": bool(cfg.get("worker_autostart", True)),
+        "country": str(cfg.get("country", "USA")),
+        "queue_count": q_len,
+        "accounts_count": acc_len,
+        "errors_count": err_len,
+    }

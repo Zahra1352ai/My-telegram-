@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 set -e
 
-# Single-service startup for Render:
-# - Runs controller_bot.py (owns the Render HTTP Keep-Alive on $PORT)
-# - If you also have bot.py, uncomment the line below to run it in background:
-# python bot.py &
+# Launch background auto-account worker (reads config.active & pending_phones_queue from SQLite)
+python account_worker.py &
+WORKER_PID=$!
+
+cleanup() {
+  kill "$WORKER_PID" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
 
 exec python controller_bot.py
